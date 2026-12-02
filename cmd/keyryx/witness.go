@@ -133,8 +133,7 @@ func anchor(ctx context.Context, wl *wlog.Log, c *tsa.Client) error {
 	if err != nil {
 		return err
 	}
-	return wl.Append(wlog.Entry{Kind: "anchor", SeenAt: time.Now().Unix(), Size: h.Size, Token: base64.StdEncoding.EncodeToString(tok.DER),
-		GenTime: tok.GenTime.Unix()})
+	return wl.Anchor(h, base64.StdEncoding.EncodeToString(tok.DER), tok.GenTime.Unix())
 }
 
 func rootOf(h wlog.Head) (merkle.Hash, error) {

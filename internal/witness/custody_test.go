@@ -217,7 +217,7 @@ func TestAChangedDelegationRootIsAHighFindingAndIsNotUsed(t *testing.T) {
 		t.Fatalf("control: %+v", got)
 	}
 	pinned := false
-	for _, e := range s.log.Entries() {
+	for _, e := range logEntries(t, s.log) {
 		if e.Kind == "delegation_root" && fmt.Sprint(e.Kids) == fmt.Sprint(kidsOf(f.signer)) {
 			pinned = true
 		}
@@ -297,7 +297,7 @@ func TestACheckpointWaitsWhileCustodyIsUnreachable(t *testing.T) {
 	}
 	accepted := func(count int64) int {
 		n := 0
-		for _, e := range s.log.Entries() {
+		for _, e := range logEntries(t, s.log) {
 			if e.Kind == "checkpoint" && e.Count == count {
 				n++
 			}

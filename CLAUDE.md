@@ -349,6 +349,44 @@ docs or commit messages, as tooling for acting against anyone else.
     `TestVerifyRefusesToSayOKAboutNothing`, `TestAKeySetReadsBackAsKeysByKid`,
     `TestTheBuiltWitnessCatchesARewriteAndVerifyChecksItsLog`)*
 
+    What the witness holds does not grow with its log. The open reads both
+    files a line at a time (every check above still made), the rebuild of the
+    witness's state reads the entries one at a time (`Log.Each`), and the open
+    log keeps the tree's right edge, the latest head and the sizes a
+    time-stamp names; entries are read from `log.ndjson` and proofs built from
+    `leaves.idx` (each entry's offset and leaf, rebuilt from the log at every
+    open, every line read checked against its leaf), never from memory.
+    `@claude 2026-12-02`: the entry log stays append-only, because a verifier
+    holding any old head is owed a consistency proof and that needs every
+    leaf; the heads file does not, because the latest head commits to every
+    entry and no route serves an older one. It keeps the latest head, every
+    head an `anchor` entry names (the last of that size, the one stamped), and
+    at most `maxLoose` (1024) others, removed by a compaction (new file,
+    synced, renamed, directory synced) and by every open. A time-stamp goes in
+    only through `Log.Anchor`, and only of the latest head, so the head it
+    names is the one kept; a rename whose directory sync failed still swaps to
+    the new file and syncs again at the next head; a failed write that could
+    not be taken back stops the log until a reopen; a proof is built only from
+    an index whose root is the one the log keeps in memory. This is this
+    repository's reading, open to reversal; it was forced by forge's witness,
+    killed at every start by a 1 GiB limit over 184 MB of entries and 305 MB of
+    heads. *(tests: `TestOpeningALargeLogHoldsWhatASmallOneHolds`,
+    `TestARebuildFromALargeLogHoldsWhatASmallOneHolds`,
+    `TestTheHeadsFileKeepsTheLatestHeadAndEveryAnchoredOne`,
+    `TestALeafIndexDamagedWhileDownIsRebuiltFromTheLog`,
+    `TestProofsFromASourceAreTheProofsFromTheLeaves`,
+    `TestAFailingSourceFailsTheProof`, `TestASourceThatGivesTooFewLeavesGivesNoProof`,
+    `TestACompactionKeepsOnlyTheStampedHeadOfItsSize`,
+    `TestTheHeadsFileGrowsToTheBoundAndNoFurther`, `TestUnsignedEntriesAreCutFromTheFile`,
+    `TestAWriteThatFailsHalfwayLeavesNoTrace`, `TestATornLineLongerThanTheCapIsDiscarded`,
+    `TestAHeadOverNoEntryRefusesTheStart`,
+    `TestACompactionRefusesAHeadsFileThatDoesNotEndInTheLatest`,
+    `TestADirectorySyncThatFailsAfterTheRenameLosesNoHead`,
+    `TestAnAnchorIsTakenOnlyOfTheLatestHead`, `TestOpeningALogOfManyHeadsHoldsWhatOneHeadHolds`,
+    `TestASyncThatFailsLeavesNoTrace`, `TestAFailedWriteThatCannotBeUndoneStopsTheLog`,
+    `TestAFirstHeadBeforeTheEpochRefusesTheStart`,
+    `TestAProofIsNotBuiltFromAnIndexEditedUnderTheOpenLog`)*
+
 34. **A trailryx store root is attested in trailryx-sign's own bytes, and a
     sealed manifest that changed is reported.** The manifests are read as
     trailryx-node writes them and the store root computed as trailryx-verify

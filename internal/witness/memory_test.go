@@ -15,6 +15,9 @@ import (
 	"time"
 
 	"github.com/TAIPANBOX/agent-stack-go/v2/event"
+
+	"github.com/TAIPANBOX/keyryx/internal/statement"
+	"github.com/TAIPANBOX/keyryx/internal/wlog"
 )
 
 // The witness reads a bus it does not control. A stream it reads for the first
@@ -133,7 +136,7 @@ func TestAStreamWithNoChainRaisesABoundedNumberOfFindings(t *testing.T) {
 	if summary.Data["more_restarts"] != rest || summary.Data["unexplained_restarts"] != rest || summary.Severity != "high" {
 		t.Fatalf("the summary: %+v", summary)
 	}
-	if n := len(s.log.Entries()); n > 64 {
+	if n := len(logEntries(t, s.log)); n > 64 {
 		t.Fatalf("the witness's log took %d entries for one read", n)
 	}
 }
@@ -277,7 +280,7 @@ func TestCheckpointsLeftBehindAreAnsweredInOnePass(t *testing.T) {
 		t.Fatalf("five records left behind made %d reads of the stream from byte zero, want one", n)
 	}
 	kept := 0
-	for _, e := range s.log.Entries() {
+	for _, e := range logEntries(t, s.log) {
 		if e.Kind == "checkpoint" {
 			kept++
 		}
@@ -301,7 +304,7 @@ func TestPendingCheckpointsAreAnsweredFromTheReadItself(t *testing.T) {
 		t.Fatalf("three checkpoints read with the stream made %d reads of it from byte zero, want none", n)
 	}
 	kept := 0
-	for _, e := range s.log.Entries() {
+	for _, e := range logEntries(t, s.log) {
 		if e.Kind == "checkpoint" {
 			kept++
 		}
@@ -336,5 +339,48 @@ func TestALineCrossingTheBoundInAnyPieceIsHashedWhole(t *testing.T) {
 		if (got != nil) != (n <= limit) {
 			t.Errorf("a line of %d bytes was returned %v, want %v", n, got != nil, n <= limit)
 		}
+	}
+}
+
+func TestARebuildFromALargeLogHoldsWhatASmallOneHolds(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a witness log of 200000 entries")
+	}
+	s := newStand(t, nil)
+	const n = 200_000
+	batch := make([]wlog.Entry, 0, 10_000)
+	for i := range n {
+		batch = append(batch, wlog.Entry{Kind: "stream", SeenAt: t0.Unix() + int64(i), Stream: "wardryx.ndjson", Lines: int64(i + 1), Bytes: int64(200 * (i + 1)),
+			Prefix: fmt.Sprintf("sha256:%064x", i), Head: fmt.Sprintf("sha256:%064x", i+1), Mode: "full"})
+		if len(batch) == cap(batch) {
+			if err := s.log.Append(batch...); err != nil {
+				t.Fatal(err)
+			}
+			batch = batch[:0]
+		}
+	}
+	if _, err := s.log.Sign(s.store); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.log.Close()
+	l, err := wlog.Open(s.wdata, statement.StoreKeys(s.store, wlog.KeyES384, wlog.KeyMLDSA), s.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var w *Witness
+	peak := peakHeap(func() {
+		if w, err = New(s.cfg, l, s.store, s.keys, s.alerts, s.clock); err != nil {
+			t.Fatalf("New: %v", err)
+		}
+	})
+	// An entry held per entry is some 400 bytes, 80 MB here. A rebuild that
+	// reads them one at a time holds one and the state they leave.
+	if peak > 8<<20 {
+		t.Fatalf("rebuilding from a log of %d entries held %d MiB at its peak", n, peak>>20)
+	}
+	st := w.streams["wardryx.ndjson"]
+	if st == nil || st.lines != n || st.bytes != 200*n || st.head != fmt.Sprintf("sha256:%064x", n) {
+		t.Fatalf("the state is not the last entry's: %+v", st)
 	}
 }

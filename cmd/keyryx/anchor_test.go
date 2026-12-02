@@ -109,7 +109,7 @@ func TestAnAnchorNeedsAHeadAndStampsExactlyTheLatestOne(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer refusing.Close()
-	before := len(l.Entries())
+	before := len(logEntries(t, l))
 	err = anchor(context.Background(), l, &tsa.Client{URL: refusing.URL, HTTP: refusing.Client()})
 	if err == nil || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("a TSA that refused: %v", err)
@@ -119,7 +119,7 @@ func TestAnAnchorNeedsAHeadAndStampsExactlyTheLatestOne(t *testing.T) {
 	if !bytes.Contains(body, want[:]) {
 		t.Fatalf("the query does not carry the SHA-384 of the latest head's input")
 	}
-	if len(l.Entries()) != before {
+	if len(logEntries(t, l)) != before {
 		t.Fatal("a refused time-stamp was written into the log")
 	}
 }
@@ -163,4 +163,14 @@ func TestListenSocketReplacesAStaleSocketAndNothingElse(t *testing.T) {
 	if _, err := listenSocket(filepath.Join(dir, "missing", "s.sock"), 0o600); err == nil {
 		t.Fatal("a socket in a directory that is not there was listened on")
 	}
+}
+
+// logEntries reads every entry of l, for a test to look at.
+func logEntries(t testing.TB, l *wlog.Log) []wlog.Entry {
+	t.Helper()
+	var out []wlog.Entry
+	if err := l.Each(func(e wlog.Entry) error { out = append(out, e); return nil }); err != nil {
+		t.Fatalf("reading the witness log: %v", err)
+	}
+	return out
 }

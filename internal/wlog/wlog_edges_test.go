@@ -30,25 +30,28 @@ func TestTheReadersHandOutCopiesWithinBounds(t *testing.T) {
 	}
 	raw, _ := os.ReadFile(filepath.Join(s.dir, LogFile))
 	file := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
-	lines := s.log.Lines(1, 3)
-	if len(lines) != 2 || string(lines[0]) != file[1] || string(lines[1]) != file[2] {
-		t.Fatalf("Lines(1, 3) = %q, want %q", lines, file[1:3])
+	lines, err := s.log.Lines(1, 3)
+	if err != nil || len(lines) != 2 || string(lines[0]) != file[1] || string(lines[1]) != file[2] {
+		t.Fatalf("Lines(1, 3) = %q %v, want %q", lines, err, file[1:3])
 	}
-	if all := s.log.Lines(0, 4); len(all) != 4 {
-		t.Fatalf("Lines(0, 4) = %d lines", len(all))
+	lines[0][0] = 'X'
+	if again, _ := s.log.Lines(1, 2); string(again[0]) != file[1] {
+		t.Fatal("an edit of the lines handed out reached the log")
+	}
+	if all, err := s.log.Lines(0, 4); err != nil || len(all) != 4 {
+		t.Fatalf("Lines(0, 4) = %d lines, %v", len(all), err)
+	}
+	if none, err := s.log.Lines(2, 2); err != nil || len(none) != 0 {
+		t.Fatalf("Lines(2, 2) = %q, %v", none, err)
 	}
 	for _, r := range [][2]int{{-1, 2}, {0, 5}, {3, 2}, {5, 5}} {
-		if got := s.log.Lines(r[0], r[1]); got != nil {
-			t.Errorf("Lines(%d, %d) = %q, want nothing", r[0], r[1], got)
+		if got, err := s.log.Lines(r[0], r[1]); got != nil || err == nil {
+			t.Errorf("Lines(%d, %d) = %q, %v, want a refusal", r[0], r[1], got, err)
 		}
 	}
-	es := s.log.Entries()
+	es := entries(t, s.log)
 	if len(es) != 4 || !reflect.DeepEqual(es[2], entry(2)) {
 		t.Fatalf("entries %+v", es)
-	}
-	es[2].Stream = "edited"
-	if s.log.Entries()[2].Stream != "wardryx.ndjson" {
-		t.Fatal("an edit of the entries handed out reached the log")
 	}
 }
 
@@ -78,8 +81,8 @@ func TestWhatCannotBeWrittenIsNotAppended(t *testing.T) {
 	if err := s.log.Append(entry(2)); err == nil || s.log.Size() != 2 {
 		t.Fatalf("an append after Close: %v, size %d", err, s.log.Size())
 	}
-	if _, err := s.log.Sign(s.store); err == nil || len(s.log.Heads()) != 1 {
-		t.Fatalf("a sign after Close: %v, %d heads", err, len(s.log.Heads()))
+	if _, err := s.log.Sign(s.store); err == nil || len(heads(t, s.log)) != 1 {
+		t.Fatalf("a sign after Close: %v, %d heads", err, len(heads(t, s.log)))
 	}
 }
 
@@ -102,8 +105,8 @@ func TestAHeadMissingAHalfIsNeitherKeptNorWritten(t *testing.T) {
 	if _, err := s.log.Sign(failingSigner{s.store}); err == nil || !strings.Contains(err.Error(), "ML-DSA half is gone") {
 		t.Fatalf("a half that did not sign: %v", err)
 	}
-	if len(s.log.Heads()) != 1 {
-		t.Fatalf("a head with one half was kept: %d heads", len(s.log.Heads()))
+	if hs := heads(t, s.log); len(hs) != 1 {
+		t.Fatalf("a head with one half was kept: %d heads", len(hs))
 	}
 	raw, _ := os.ReadFile(filepath.Join(s.dir, HeadsFile))
 	if bytes.Count(raw, []byte("\n")) != 1 {
@@ -126,7 +129,7 @@ func TestAHeadNeverGoesBackWhenTheClockDoes(t *testing.T) {
 		t.Fatalf("the second head is at %d, the first at %d: a clock that went back moved the head back", h2.At, h1.At)
 	}
 	s.reopen(t)
-	if len(s.log.Heads()) != 2 {
+	if latest, ok := s.log.Latest(); !ok || latest != h2 {
 		t.Fatal("the log does not reopen over a head clamped to the one before")
 	}
 }

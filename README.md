@@ -7,7 +7,7 @@ writers who saw the record when it was written.**
 
 [![CI](https://github.com/TAIPANBOX/keyryx/actions/workflows/ci.yml/badge.svg)](https://github.com/TAIPANBOX/keyryx/actions/workflows/ci.yml)
 ![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)
-![tests](https://img.shields.io/badge/tests-285-brightgreen.svg)
+![tests](https://img.shields.io/badge/tests-306-brightgreen.svg)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Status](https://img.shields.io/badge/runtime%20dependencies-2-blue.svg)
 
@@ -427,6 +427,22 @@ with a tree head signed by ES384 and ML-DSA-65 (`heads.ndjson`). When an
 operator names an RFC 3161 time-stamping authority, the latest head is
 time-stamped every `KEYRYX_WITNESS_TSA_EVERY` and the token goes into the log.
 
+What the witness holds does not grow with its log. A start reads both files
+one line at a time, checks every entry and every head as before, and keeps the
+tree's right edge, the latest head and the sizes a time-stamp names; the
+entries stay on disk, and their offsets and leaf hashes go into `leaves.idx`, a
+cache rebuilt from the log at every start, which proofs and entry reads are
+served from (each line read is checked against its leaf). The entry log is
+append-only for good: a verifier holding any old head is owed a consistency
+proof, and that needs every leaf. The heads file is not: the latest head
+commits to every entry, and the witness serves no older head, so it keeps the
+latest, every head a time-stamp names (the token is over that head), and at
+most 1024 others, which a compaction (a new file, synced, renamed over the old)
+and every start remove. So the heads file grows by one head per time-stamp the
+operator asked for, and the entry log by one entry per stream per interval
+plus findings, which costs disk and the time a start takes to read it, never
+memory.
+
 | witness route | what |
 |---|---|
 | `GET /healthz` | liveness |
@@ -475,7 +491,7 @@ each what `GET /v1/statements/{kid}` answered.
 
 ## Testing
 
-267 tests. Tier T3: these are key and signature decisions where a wrong answer
+288 tests. Tier T3: these are key and signature decisions where a wrong answer
 is silent, so every new test is red first and the product code is
 mutation-tested. CI measures total statement coverage on every push (91.0% on
 main as of 2026-11-27, ratchet floor in `.coverage-floor` with a 90% target,
@@ -509,6 +525,15 @@ How this version works, and where each claim was run.
 - **The cosign signature of v0.1.4 was verified** with the keyless check, on
   2026-11-07 (see VALIDATION.md). v0.1.1 to v0.1.4 are signed in the legacy
   cosign format.
+- **The witness's entry log grows for as long as the witness runs.** It is
+  append-only by design (see the witness section), so it costs disk at the rate
+  it observes, one entry per stream per interval plus findings; on forge that
+  came to some 4 MB a day. A start reads it once, one line at a time, so the
+  time a start takes grows with it while the memory does not. Up to v0.2.0 a
+  start read both files whole, and on 2026-12-02, with 184 MB of entries and
+  305 MB of heads, forge's witness was killed at every start by a 1 GiB limit;
+  the first start of this version over such a directory also checks every old
+  head once before it compacts them.
 - **The diagrams' text fit is measured against Helvetica's advance widths,** which
   Arial matches by design. The widths are the design font's, not a browser's
   glyph shaping.

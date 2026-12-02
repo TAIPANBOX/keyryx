@@ -66,6 +66,18 @@ Feature: An independent witness of the record
     When its root is taken from the frontier after each leaf
     Then it is the root of the whole tree every time
 
+  # @test:TestProofsFromASourceAreTheProofsFromTheLeaves
+  Scenario: A proof built from leaves on disk is the proof built from leaves in memory
+    Given trees of one to seventy leaves handed out in ranges
+    When every root, inclusion proof and consistency proof is built from them
+    Then each is the one RFC 9162's recursion gives over the leaves in memory, and an inclusion proof reads every other leaf once
+
+  # @test:TestAFailingSourceFailsTheProof
+  Scenario: A source that fails fails the proof
+    Given leaves handed out by a source that fails at one leaf
+    When a root or a proof is built that needs that leaf
+    Then it fails, and a proof is never given shortened
+
   # @test:TestEveryInclusionProofVerifiesAndNoOtherDoes
   Scenario: An inclusion proof proves one leaf at one place in one tree
     Given every leaf of trees of one to thirty-three leaves
@@ -167,6 +179,42 @@ Feature: An independent witness of the record
     Given half a line at the end of the log and of the heads
     When the log is opened and grows
     Then the half lines are gone and the log continues
+
+  # @test:TestOpeningALargeLogHoldsWhatASmallOneHolds
+  Scenario: A witness reopening a large log holds no more than for a small one
+    Given a witness log of two hundred thousand entries on disk
+    When the log is opened, its entries are read back and a proof is asked
+    Then the memory held at the peak and afterwards stays under a bound that does not grow with the files
+
+  # @test:TestARebuildFromALargeLogHoldsWhatASmallOneHolds
+  Scenario: A witness rebuilding its state from a large log holds no more than for a small one
+    Given a witness log of two hundred thousand stream entries
+    When the witness rebuilds its state from it
+    Then the memory held stays under a bound that does not grow with the log, and the state is the last entry's
+
+  # @test:TestTheHeadsFileKeepsTheLatestHeadAndEveryAnchoredOne
+  Scenario: The heads file keeps the latest head and every head a time-stamp names
+    Given fifty heads signed over a growing log, with a time-stamp taken of the tenth
+    When the log signs, and when it is reopened
+    Then the heads file holds the tenth head and the latest, both verify, and a verifier holding any earlier head still gets a consistency proof
+
+  # @test:TestALeafIndexDamagedWhileDownIsRebuiltFromTheLog
+  Scenario: The leaf index is rebuilt from the log at every start
+    Given the leaf index edited, cut short, grown or removed while the witness was down
+    When the log is opened
+    Then every proof and every entry served is the log's, and the index is the log's again
+
+  # @test:TestTheHeadsFileGrowsToTheBoundAndNoFurther
+  Scenario: The heads file grows to its bound and no further
+    Given heads signed one after another with no time-stamp
+    When each is written
+    Then the file holds the latest and at most the bound of others, and the head past the bound compacts it to the latest
+
+  # @test:TestAWriteThatFailsHalfwayLeavesNoTrace
+  Scenario: A write that fails halfway leaves no trace
+    Given an append, an index write and a head that each fail part of the way through
+    When each is refused
+    Then the files are as they were, and the log grows and reopens after them
 
   # @test:TestAHeadThatGoesBackInTimeRefusesTheStart
   Scenario: A head that goes back in time refuses the start
