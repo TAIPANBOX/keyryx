@@ -38,8 +38,8 @@ func TestADirectorySyncThatFailsAfterTheRenameLosesNoHead(t *testing.T) {
 	if !failed {
 		t.Fatal("no compaction ran, so this test measured nothing")
 	}
-	last := s.grow(t, 5, 1)
-	last = s.grow(t, 6, 1)
+	s.grow(t, 5, 1)
+	last := s.grow(t, 6, 1)
 	s.reopen(t)
 	if latest, ok := s.log.Latest(); !ok || latest != last || s.log.Size() != 7 {
 		t.Fatalf("after a failed directory sync and a reopen: %d entries, latest of size %d, want 7 and %d", s.log.Size(), latest.Size, last.Size)
