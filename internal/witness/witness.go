@@ -205,7 +205,9 @@ func New(cfg Config, log *wlog.Log, signer statement.Signer, keys Keys, alerts A
 	w := &Witness{cfg: cfg, log: log, signer: signer, keys: keys, alerts: alerts, now: now,
 		streams: map[string]*streamState{}, roots: map[string]*rootState{}, lastRootAt: map[string]time.Time{},
 		linesAtRoot: map[string]int64{}, missing: map[string]bool{}}
-	for _, e := range log.Entries() {
+	// The log is read one entry at a time: what the rebuild holds is the
+	// state, never the log.
+	err := log.Each(func(e wlog.Entry) error {
 		switch e.Kind {
 		case "stream":
 			st := w.streams[e.Stream]
@@ -239,6 +241,10 @@ func New(cfg Config, log *wlog.Log, signer statement.Signer, keys Keys, alerts A
 		case "delegation_root":
 			w.pin = append([]string(nil), e.Kids...)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("witness: rebuilding from its log: %w", err)
 	}
 	return w, nil
 }

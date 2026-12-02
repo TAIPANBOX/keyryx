@@ -129,7 +129,7 @@ func TestTheWitnessRoutesServeProofsThatVerify(t *testing.T) {
 		b, _ := json.Marshal(en)
 		var want wlog.Entry
 		_ = json.Unmarshal(b, &want)
-		if want.Lines != l.Entries()[2+i].Lines {
+		if want.Lines != logEntries(t, l)[2+i].Lines {
 			t.Fatalf("entry %d: %v", 2+i, en)
 		}
 	}
@@ -187,4 +187,14 @@ func hexOrB64(s string) ([]byte, error) {
 		return b, nil
 	}
 	return hex.DecodeString(s)
+}
+
+// logEntries reads every entry of l, for a test to look at.
+func logEntries(t testing.TB, l *wlog.Log) []wlog.Entry {
+	t.Helper()
+	var out []wlog.Entry
+	if err := l.Each(func(e wlog.Entry) error { out = append(out, e); return nil }); err != nil {
+		t.Fatalf("reading the witness log: %v", err)
+	}
+	return out
 }

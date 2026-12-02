@@ -113,10 +113,12 @@ func TestTheLogIsAMerkleTreeAndEveryHeadIsSignedByBothHalves(t *testing.T) {
 	}
 	h2 := s.grow(t, 5, 3)
 	s.reopen(t)
-	if s.log.Size() != 8 || len(s.log.Heads()) != 2 {
-		t.Fatalf("after a reopen: %d leaves, %d heads", s.log.Size(), len(s.log.Heads()))
+	// A reopen keeps the latest head; a verifier who kept the first one
+	// still gets the proof that the log only grew from it.
+	if hs := heads(t, s.log); s.log.Size() != 8 || len(hs) != 1 || hs[0] != h2 {
+		t.Fatalf("after a reopen: %d leaves, heads %+v", s.log.Size(), hs)
 	}
-	p, err := merkle.ConsistencyProof(s.log.Leaves(), int(h1.Size))
+	p, err := s.log.ConsistencyProof(int(h1.Size), int(h2.Size))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,13 +218,13 @@ func TestATornLastLineIsDiscardedAndTheLogContinues(t *testing.T) {
 		_ = fh.Close()
 	}
 	s.reopen(t)
-	if s.log.Size() != 3 || len(s.log.Heads()) != 1 {
-		t.Fatalf("after a torn tail: %d leaves, %d heads", s.log.Size(), len(s.log.Heads()))
+	if s.log.Size() != 3 || len(heads(t, s.log)) != 1 {
+		t.Fatalf("after a torn tail: %d leaves, %d heads", s.log.Size(), len(heads(t, s.log)))
 	}
-	s.grow(t, 3, 2)
+	h := s.grow(t, 3, 2)
 	s.reopen(t)
-	if s.log.Size() != 5 || len(s.log.Heads()) != 2 {
-		t.Fatalf("the log did not continue: %d leaves, %d heads", s.log.Size(), len(s.log.Heads()))
+	if latest, ok := s.log.Latest(); s.log.Size() != 5 || !ok || latest != h {
+		t.Fatalf("the log did not continue: %d leaves, latest %+v", s.log.Size(), latest)
 	}
 	// Entries written and never signed, as a crash between the two leaves
 	// them, are nobody's word: they are dropped and observed again.
@@ -243,7 +245,10 @@ func TestAHeadThatGoesBackInTimeRefusesTheStart(t *testing.T) {
 	if err := s.log.Append(entry(2)); err != nil {
 		t.Fatal(err)
 	}
-	root := merkle.Root(s.log.Leaves())
+	root, err := s.log.RootAt(3)
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := Head{Size: 3, Root: hex.EncodeToString(root[:]), At: h1.At - 60}
 	in := HeadInput(h.Size, root, h.At)
 	for _, half := range []struct {
@@ -283,11 +288,12 @@ func TestHostileLogFilesNeverPanicAndNeverOpenInconsistent(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		for _, h := range l.Heads() {
-			if mustRoot(t, h) != merkle.Root(l.Leaves()[:h.Size]) {
+		for _, h := range heads(t, l) {
+			if r, err := l.RootAt(int(h.Size)); err != nil || mustRoot(t, h) != r {
 				t.Fatalf("case %d: a log opened whose head does not match its leaves", i)
 			}
 		}
+		_ = l.Close()
 		_ = os.WriteFile(logPath, orig, 0o600)
 	}
 }
@@ -328,4 +334,24 @@ func mustRoot(t *testing.T, h Head) merkle.Hash {
 	var r merkle.Hash
 	copy(r[:], b)
 	return r
+}
+
+// heads reads the heads file of l, for a test to look at.
+func heads(t testing.TB, l *Log) []Head {
+	t.Helper()
+	hs, err := l.Heads()
+	if err != nil {
+		t.Fatalf("reading the heads: %v", err)
+	}
+	return hs
+}
+
+// entries reads every entry of l, for a test to look at.
+func entries(t testing.TB, l *Log) []Entry {
+	t.Helper()
+	var out []Entry
+	if err := l.Each(func(e Entry) error { out = append(out, e); return nil }); err != nil {
+		t.Fatalf("reading the log: %v", err)
+	}
+	return out
 }

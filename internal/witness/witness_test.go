@@ -281,7 +281,7 @@ func TestAnHonestStreamIsWitnessedAndRaisesNothing(t *testing.T) {
 		}
 	}
 	kinds := map[string]int{}
-	for _, e := range s.log.Entries() {
+	for _, e := range logEntries(t, s.log) {
 		kinds[e.Kind]++
 	}
 	if kinds["stream"] == 0 || kinds["checkpoint"] != 4 {
@@ -439,7 +439,7 @@ func TestACheckpointAheadOfTheStreamWaits(t *testing.T) {
 		t.Fatalf("once the line arrived: %+v", got)
 	}
 	n := 0
-	for _, e := range s.log.Entries() {
+	for _, e := range logEntries(t, s.log) {
 		if e.Kind == "checkpoint" && e.Count == 3 {
 			n++
 		}
@@ -459,7 +459,7 @@ func TestAForwardIntervalReadsOnlyNewBytesAndAFullOneReadsAll(t *testing.T) {
 		t.Fatalf("a forward interval read bytes it had already hashed: %+v", got)
 	}
 	modes := map[string]bool{}
-	for _, e := range s.log.Entries() {
+	for _, e := range logEntries(t, s.log) {
 		if e.Kind == "stream" {
 			modes[e.Mode] = true
 		}
@@ -806,4 +806,14 @@ func TestACheckpointSignedByAnotherProducersKeyIsInvalid(t *testing.T) {
 	if _, err := New(cfg, s.log, s.store, s.keys, s.alerts, s.clock); err == nil {
 		t.Fatal("a witness that reads checkpoints with no stream bound to a key started")
 	}
+}
+
+// logEntries reads every entry of l, for a test to look at.
+func logEntries(t testing.TB, l *wlog.Log) []wlog.Entry {
+	t.Helper()
+	var out []wlog.Entry
+	if err := l.Each(func(e wlog.Entry) error { out = append(out, e); return nil }); err != nil {
+		t.Fatalf("reading the witness log: %v", err)
+	}
+	return out
 }

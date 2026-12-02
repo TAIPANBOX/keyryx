@@ -119,33 +119,37 @@ func hexes(hs []merkle.Hash) []string {
 	return out
 }
 
+// unavailable is a read of the log's files that failed: the log is still
+// the witness's, and the answer says only that it cannot be given now.
+func unavailable(w http.ResponseWriter) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": http.StatusText(http.StatusServiceUnavailable)})
+}
+
 func (s *Server) inclusion(w http.ResponseWriter, r *http.Request) {
 	index, ok1 := param(r, "index")
 	size, ok2 := param(r, "size")
-	leaves := s.Log.Leaves()
-	if !ok1 || !ok2 || size < 1 || size > len(leaves) || index >= size {
+	if !ok1 || !ok2 || size < 1 || int64(size) > s.Log.Size() || index >= size {
 		bad(w)
 		return
 	}
-	p, err := merkle.InclusionProof(leaves[:size], index)
+	leaf, p, err := s.Log.InclusionProof(index, size)
 	if err != nil {
-		bad(w)
+		unavailable(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"index": index, "size": size, "leaf": hex.EncodeToString(leaves[index][:]), "proof": hexes(p)})
+	writeJSON(w, http.StatusOK, map[string]any{"index": index, "size": size, "leaf": hex.EncodeToString(leaf[:]), "proof": hexes(p)})
 }
 
 func (s *Server) consistency(w http.ResponseWriter, r *http.Request) {
 	first, ok1 := param(r, "first")
 	second, ok2 := param(r, "second")
-	leaves := s.Log.Leaves()
-	if !ok1 || !ok2 || first < 1 || first > second || second > len(leaves) {
+	if !ok1 || !ok2 || first < 1 || first > second || int64(second) > s.Log.Size() {
 		bad(w)
 		return
 	}
-	p, err := merkle.ConsistencyProof(leaves[:second], first)
+	p, err := s.Log.ConsistencyProof(first, second)
 	if err != nil {
-		bad(w)
+		unavailable(w)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"first": first, "second": second, "proof": hexes(p)})
@@ -158,8 +162,13 @@ func (s *Server) entries(w http.ResponseWriter, r *http.Request) {
 		bad(w)
 		return
 	}
+	lines, err := s.Log.Lines(start, end)
+	if err != nil {
+		unavailable(w)
+		return
+	}
 	out := []json.RawMessage{}
-	for _, line := range s.Log.Lines(start, end) {
+	for _, line := range lines {
 		out = append(out, json.RawMessage(line))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"start": start, "end": end, "entries": out})

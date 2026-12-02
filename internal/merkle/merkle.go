@@ -55,23 +55,76 @@ func Root(leaves []Hash) Hash {
 	return NodeHash(Root(leaves[:k]), Root(leaves[k:]))
 }
 
-// InclusionProof is PATH(index, leaves), RFC 9162 section 2.1.3.1.
-func InclusionProof(leaves []Hash, index int) ([]Hash, error) {
-	if index < 0 || index >= len(leaves) {
-		return nil, errors.New("merkle: the index is not a leaf of the tree")
-	}
-	return path(index, leaves), nil
-}
+// Source hands out the leaf hashes [start, end) of a tree, in order. A log
+// that keeps its leaves on disk is a source, so a proof over it holds the
+// O(log n) hashes of the proof and never the leaves.
+type Source func(start, end int, fn func(Hash)) error
 
-func path(m int, d []Hash) []Hash {
-	if len(d) <= 1 {
+// slice is a source over leaves in memory.
+func slice(leaves []Hash) Source {
+	return func(start, end int, fn func(Hash)) error {
+		for _, l := range leaves[start:end] {
+			fn(l)
+		}
 		return nil
 	}
-	k := split(len(d))
-	if m < k {
-		return append(path(m, d[:k]), Root(d[k:]))
+}
+
+// RootFrom is the root of the tree of the leaves [start, end) of src: MTH of
+// that range, folded on a frontier as the leaves pass.
+func RootFrom(src Source, start, end int) (Hash, error) {
+	var f Frontier
+	if err := src(start, end, f.Add); err != nil {
+		return Hash{}, err
 	}
-	return append(path(m-k, d[k:]), Root(d[:k]))
+	if f.Size() != end-start {
+		return Hash{}, errors.New("merkle: the source gave another number of leaves than asked")
+	}
+	return f.Root(), nil
+}
+
+// InclusionProof is PATH(index, leaves), RFC 9162 section 2.1.3.1.
+func InclusionProof(leaves []Hash, index int) ([]Hash, error) {
+	return InclusionProofFrom(slice(leaves), len(leaves), index)
+}
+
+// InclusionProofFrom is PATH(index, D[0:size]) over the leaves of src. It
+// reads every leaf but the one proved, once.
+func InclusionProofFrom(src Source, size, index int) ([]Hash, error) {
+	if index < 0 || index >= size {
+		return nil, errors.New("merkle: the index is not a leaf of the tree")
+	}
+	b := builder{src: src}
+	p := b.path(index, 0, size)
+	return p, b.err
+}
+
+// builder walks RFC 9162's recursion over ranges of a source, keeping the
+// first error the source returned.
+type builder struct {
+	src Source
+	err error
+}
+
+func (b *builder) root(lo, hi int) Hash {
+	if b.err != nil {
+		return Hash{}
+	}
+	r, err := RootFrom(b.src, lo, hi)
+	b.err = err
+	return r
+}
+
+// path is PATH(m, D[lo:hi]).
+func (b *builder) path(m, lo, hi int) []Hash {
+	if hi-lo <= 1 {
+		return nil
+	}
+	k := split(hi - lo)
+	if m < k {
+		return append(b.path(m, lo, lo+k), b.root(lo+k, hi))
+	}
+	return append(b.path(m-k, lo+k, hi), b.root(lo, lo+k))
 }
 
 // VerifyInclusion is RFC 9162 section 2.1.3.2.
@@ -103,25 +156,33 @@ func VerifyInclusion(leaf Hash, index, size int, proof []Hash, root Hash) bool {
 // ConsistencyProof is PROOF(m, leaves), RFC 9162 section 2.1.4.1, from the
 // tree of the first m leaves to the tree of all of them.
 func ConsistencyProof(leaves []Hash, m int) ([]Hash, error) {
-	if m <= 0 || m > len(leaves) {
-		return nil, errors.New("merkle: the first size is not between one and the tree's size")
-	}
-	return subproof(m, leaves, true), nil
+	return ConsistencyProofFrom(slice(leaves), len(leaves), m)
 }
 
-func subproof(m int, d []Hash, b bool) []Hash {
-	n := len(d)
+// ConsistencyProofFrom is PROOF(m, D[0:size]) over the leaves of src.
+func ConsistencyProofFrom(src Source, size, m int) ([]Hash, error) {
+	if m <= 0 || m > size {
+		return nil, errors.New("merkle: the first size is not between one and the tree's size")
+	}
+	b := builder{src: src}
+	p := b.subproof(m, 0, size, true)
+	return p, b.err
+}
+
+// subproof is SUBPROOF(m, D[lo:hi], b).
+func (b *builder) subproof(m, lo, hi int, whole bool) []Hash {
+	n := hi - lo
 	if m == n {
-		if b {
+		if whole {
 			return nil
 		}
-		return []Hash{Root(d)}
+		return []Hash{b.root(lo, hi)}
 	}
 	k := split(n)
 	if m <= k {
-		return append(subproof(m, d[:k], b), Root(d[k:]))
+		return append(b.subproof(m, lo, lo+k, whole), b.root(lo+k, hi))
 	}
-	return append(subproof(m-k, d[k:], false), Root(d[:k]))
+	return append(b.subproof(m-k, lo+k, hi, false), b.root(lo, lo+k))
 }
 
 // VerifyConsistency is RFC 9162 section 2.1.4.2: the tree of size n whose
