@@ -4,13 +4,13 @@
 # distroless static and what makes cross-compiling to arm64 free. The base
 # images are pinned by digest, not by tag: a tag can move under an operator
 # without anyone choosing that, a digest cannot (gate:
-# scripts/base-images-pinned-by-digest.sh). The build stage is the golang:1.27.4
+# scripts/base-images-pinned-by-digest.sh). The build stage is the golang:1.27.5
 # index (Go 1.27.4 fixes GO-2026-6859 in net/http); the runtime is the one
 # the sibling Go services of this stack already run on.
 #
 # NEEDS BUILDKIT for $BUILDPLATFORM (the default in Docker 23 and later).
 
-FROM --platform=$BUILDPLATFORM golang@sha256:08bcb99a38f85a265f9a93d1d3323e2440eec333380f3ea26ee0dec9264bb41c AS build
+FROM --platform=$BUILDPLATFORM golang@sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4 AS build
 ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY go.mod go.su[m] ./
