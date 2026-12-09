@@ -88,8 +88,12 @@ fault "readme numbers: the prose count drifts from the suite" \
   fail ./scripts/readme-numbers.sh
 
 # --- base-images-pinned-by-digest -----------------------------------------
+# The golang digest is read from the Dockerfile, not written here, so a base
+# image bump does not leave this anchor absent and the case BROKEN.
+GOLANG_PIN=$(grep -m1 -o 'golang@sha256:[0-9a-f]*' Dockerfile)
+[ -n "$GOLANG_PIN" ] || { echo "gates-have-teeth: Dockerfile has no golang digest pin, measured nothing" >&2; exit 3; }
 fault "base images: a FROM falls back to a moving tag" \
-  Dockerfile 'golang@sha256:08bcb99a38f85a265f9a93d1d3323e2440eec333380f3ea26ee0dec9264bb41c' 'golang:1.27' \
+  Dockerfile "$GOLANG_PIN" 'golang:1.27' \
   fail ./scripts/base-images-pinned-by-digest.sh
 fault_all "base images: every FROM line is gone" \
   Dockerfile 'FROM ' '# was FROM ' \
