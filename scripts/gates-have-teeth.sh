@@ -99,17 +99,21 @@ fault "base images: an unrelated label changes" \
   pass ./scripts/base-images-pinned-by-digest.sh
 
 # --- dependencies-are-argued ----------------------------------------------
+# The toolchain line is read from go.mod, not written here, so a toolchain bump
+# does not turn these anchors into a fault that is never applied.
+TC=$(grep -m1 '^toolchain ' go.mod)
+[ -n "$TC" ] || { echo "gates-have-teeth: go.mod has no toolchain line, measured nothing" >&2; exit 3; }
 fault "dependencies: a require line nobody argued" \
-  go.mod 'toolchain go1.27.4' $'toolchain go1.27.4\n\nrequire example.com/unargued v1.0.0' \
+  go.mod "$TC" "$TC"$'\n\nrequire example.com/unargued v1.0.0' \
   fail ./scripts/dependencies-are-argued.sh
 fault "dependencies: a require block nobody argued" \
-  go.mod 'toolchain go1.27.4' $'toolchain go1.27.4\n\nrequire (\n\texample.com/unargued v1.0.0 // indirect\n)' \
+  go.mod "$TC" "$TC"$'\n\nrequire (\n\texample.com/unargued v1.0.0 // indirect\n)' \
   fail ./scripts/dependencies-are-argued.sh
 fault "dependencies: go.mod names no module" \
   go.mod 'module github.com/TAIPANBOX/keyryx' 'modul github.com/TAIPANBOX/keyryx' \
   fail ./scripts/dependencies-are-argued.sh
 fault "dependencies: a comment in go.mod, nothing required" \
-  go.mod 'toolchain go1.27.4' $'toolchain go1.27.4\n\n// a comment, no dependency' \
+  go.mod "$TC" "$TC"$'\n\n// a comment, no dependency' \
   pass ./scripts/dependencies-are-argued.sh
 
 # --- no-owner-quotes ------------------------------------------------------
