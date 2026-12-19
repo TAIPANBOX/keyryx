@@ -173,7 +173,15 @@ func TestTheBuiltCustodyRotatesAndRevokesThroughItsAdminSocketAndTellsTheBus(t *
 			t.Errorf("the rotation names %v as the key it replaced, want %s", e.Data["previous_kid"], want[i].prev)
 		}
 	}
-	if n := state()["unannounced"]; n != float64(0) {
+	// The bus file holds both lines before custody has recorded the delivery,
+	// so the counter drains a moment after the lines appear: wait for it.
+	var n any
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if n = state()["unannounced"]; n == float64(0) {
+			break
+		}
+	}
+	if n != float64(0) {
 		t.Fatalf("custody says %v changes wait for the bus after delivery", n)
 	}
 	use, _ := os.ReadFile(filepath.Join(data, "use.ndjson"))
