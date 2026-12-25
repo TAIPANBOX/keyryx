@@ -424,7 +424,10 @@ docs or commit messages, as tooling for acting against anyone else.
     witness key's ES384 half over `witness_statement`; a manifest the witness
     saw that is rewritten or gone is `witness_root_equivocated`, and a record
     grown past a seal's worth with no new root for two seal intervals is
-    `witness_root_missing`, once. *(tests: `TestAManifestDecodesAsTrailryxEncodesIt`,
+    `witness_root_missing`, once. A record directory that is gone, does not
+    read or no longer holds what was seen is said once per tenant until it
+    reads as expected again, and the witness's log says it every interval.
+    *(tests: `TestARecordDirectoryThatIsGoneIsSaidOnce`, `TestAManifestDecodesAsTrailryxEncodesIt`,
     `TestHostileManifestsNeverDecodeAndNeverPanic`, `TestTheStoreRootIsTrailryxVerifysConstruction`,
     `TestAStoreDirectoryIsReadAsTrailryxNodeReadsIt`, `TestTheWitnessStatementIsTrailryxSignsBytes`,
     `TestAStoreRootIsAttestedAndAnEquivocationIsCaught`, `TestAMissingRootIsReported`)*
@@ -623,11 +626,15 @@ docs or commit messages, as tooling for acting against anyone else.
     key before it activates the new one, so a failure between them leaves no
     active key and never two; a new key whose write failed after the rename is
     removed, so no name gains a second next or active key. A revocation is the
-    one exception: the key leaves use and the key sets at once, whatever the
-    disk answers, the bus hears of it, the ask answers an error until the
-    record is durable, and it is written before any other key of its name is
-    made or switched. Asking again completes a missing replacement. What this
-    does not stop: a restart before the write lands brings the key back.
+    one exception, for a held key and a delegated one alike: the key leaves use
+    and the key sets at once, whatever the disk answers, the bus hears of it,
+    the ask answers an error that says so until the record is durable, the
+    state route alarms `revocation_not_durable`, and the next use tries the
+    write again. A held key's revocation is written before any other key of its
+    name is made or switched, and asking again completes a missing replacement.
+    A statement's record is written when its directory, the one above and the
+    data directory are synced. What this does not stop: a restart before the
+    write lands brings the key back.
     *(tests:
     `TestARevocationWhoseWriteFailedIsWrittenByTheNextAsk`,
     `TestARevocationWhoseReplacementFailedIsCompletedByTheNextAsk`,
@@ -637,6 +644,14 @@ docs or commit messages, as tooling for acting against anyone else.
     `TestADirectoryThatCannotBeSyncedIsAFailedWrite`,
     `TestAnUnwrittenRevocationIsWrittenBeforeAnotherKey`,
     `TestAPromotionWritesAnUnwrittenRevocationFirst`,
+    `TestARevocationOfANextOrRetiredKeyThatDidNotWriteIsWrittenByTheNextAsk`,
+    `TestAnUnwrittenRevocationIsShownAndWrittenOnTheNextUse`,
+    `TestAFileThatCannotBeSyncedIsAFailedWrite`,
+    `TestADelegatedRevocationThatDidNotWriteHoldsAndIsWrittenByTheNextAsk`,
+    `TestAnUnwrittenDelegatedRevocationIsShownAndWrittenOnUse`,
+    `TestAStatementDirectoryThatCannotBeSyncedIsAFailedWrite`,
+    `TestADelegatedRevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced`,
+    `TestARevocationNotYetOnDiskIsSaidInTheAnswerAndTheState`,
     `TestARevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced`,
     `TestARevocationCompletedByASecondAskAnnouncesTheReplacement`; mutants:
     `scripts/durability-mutants.sh`)*

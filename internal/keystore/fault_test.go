@@ -157,7 +157,10 @@ func TestAnUnwrittenRevocationIsWrittenBeforeAnotherKey(t *testing.T) {
 			t.Fatalf("%s: a key was made beside an unwritten revocation on a broken disk", step)
 		}
 		atMostOne(t, dir, c)
+		// The disk is back but for one more write, the one the use itself
+		// tries: the rotation writes the revocation again before its key.
 		heal()
+		failNth(t, step, 0)
 		if _, err := s.Rotate("approval", time.Hour); err != nil {
 			t.Fatalf("%s: rotating with the disk working: %v", step, err)
 		}
@@ -191,6 +194,9 @@ func TestAPromotionWritesAnUnwrittenRevocationFirst(t *testing.T) {
 		}
 		heal()
 		atMostOne(t, disk, c)
+		// The first write of the use fails once more; the switch writes the
+		// revocation again before it makes the next key active.
+		failNth(t, step, 0)
 		if sig, err := s.Sign("approval", []byte("x")); err != nil || sig.Kid != next.Kid {
 			t.Fatalf("%s: signs %s, %v", step, sig.Kid, err)
 		}
@@ -359,4 +365,96 @@ func TestADirectoryThatCannotBeSyncedIsAFailedWrite(t *testing.T) {
 	if _, err := s.Revoke(kid); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A next or a retired key has no replacement to write, so the second ask is
+// the only thing that writes its revocation.
+func TestARevocationOfANextOrRetiredKeyThatDidNotWriteIsWrittenByTheNextAsk(t *testing.T) {
+	for _, which := range []State{Next, Retired} {
+		for _, step := range steps {
+			dir, c := dataDir(t), &clock{t0}
+			s := open(t, dir, rootA, declared, c)
+			kid := activeKid(t, s, "approval")
+			next, err := s.Rotate("approval", time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if which == Next {
+				kid = next.Kid
+			} else {
+				c.now = t0.Add(time.Hour)
+				activeKid(t, s, "approval")
+			}
+			if got := stateOf(s, kid); got != which {
+				t.Fatalf("control: the key is %s, want %s", got, which)
+			}
+			broken(t, step)
+			for ask := range 2 {
+				if _, err := s.Revoke(kid); err == nil {
+					t.Fatalf("%s %s ask %d: answered success", which, step, ask)
+				}
+				unused(t, s, "approval", kid)
+			}
+			heal()
+			if _, err := s.Revoke(kid); err != nil {
+				t.Fatalf("%s %s: with the disk working: %v", which, step, err)
+			}
+			if got := stateOf(atMostOne(t, dir, c), kid); got != Revoked {
+				t.Fatalf("%s %s: after a restart the key is %s", which, step, got)
+			}
+		}
+	}
+}
+
+// An unwritten revocation is a debt custody shows, and pays on its next use
+// once the disk works. The replacement of an active key stays with the next
+// ask, which announces it.
+func TestAnUnwrittenRevocationIsShownAndWrittenOnTheNextUse(t *testing.T) {
+	dir, c := dataDir(t), &clock{t0}
+	s := open(t, dir, rootA, declared, c)
+	kid := activeKid(t, s, "approval")
+	broken(t, "rename")
+	if _, err := s.Revoke(kid); err == nil {
+		t.Fatal("answered success")
+	}
+	debt := s.Unwritten()
+	if len(debt) != 1 || debt[0] != (Alarm{Kind: "key", Name: "approval", Kid: kid, Reason: "revocation_not_durable"}) {
+		t.Fatalf("the debt: %+v", debt)
+	}
+	heal()
+	s.Published("approval") // any use
+	if debt := s.Unwritten(); len(debt) != 0 {
+		t.Fatalf("still owed after a use with the disk working: %+v", debt)
+	}
+	// What is on disk now, without another ask.
+	disk := dataDir(t)
+	if err := os.CopyFS(disk, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if got := stateOf(atMostOne(t, disk, c), kid); got != Revoked {
+		t.Fatalf("after a restart the key is %s", got)
+	}
+	if _, ok := s.Active("approval"); ok {
+		t.Fatal("a replacement was made with nobody asking")
+	}
+	if _, err := s.Revoke(kid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sign("approval", []byte("x")); err != nil {
+		t.Fatalf("nothing signs after the second ask: %v", err)
+	}
+}
+
+// The bytes of a record are synced before it takes its name.
+func TestAFileThatCannotBeSyncedIsAFailedWrite(t *testing.T) {
+	dir, c := dataDir(t), &clock{t0}
+	s := open(t, dir, rootA, declared, c)
+	old := syncFile
+	t.Cleanup(func() { syncFile = old })
+	syncFile = func(*os.File) error { return errDisk }
+	if _, err := s.Rotate("approval", time.Hour); err == nil {
+		t.Fatal("a rotation whose bytes were not synced answered success")
+	}
+	syncFile = old
+	atMostOne(t, dir, c)
 }

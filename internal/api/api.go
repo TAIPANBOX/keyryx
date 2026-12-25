@@ -226,6 +226,19 @@ func refuse(w http.ResponseWriter, code int, route, reason string, kv ...any) {
 	writeJSON(w, code, map[string]string{"error": http.StatusText(code)})
 }
 
+// owes says whether kid's revocation is among those not on disk.
+func owes(debt []keystore.Alarm, kid string) bool {
+	return slices.ContainsFunc(debt, func(a keystore.Alarm) bool { return a.Kid == kid })
+}
+
+// refuseUnwritten answers a revocation that holds in memory and not on disk,
+// and says so: an operator who reads only the answer must ask again.
+func refuseUnwritten(w http.ResponseWriter, route, reason, kid string, err error) {
+	log.Printf("keyryx: refused %s: reason=%s kid=%q error=%q; the revocation is not on disk", route, reason, kid, err.Error())
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": http.StatusText(http.StatusInternalServerError),
+		"detail": "the key is out of use in memory and its revocation is not on disk: ask again until this succeeds, a restart before that brings the key back"})
+}
+
 // consumer says who is asking. A request that came in on a consumer's socket
 // is that consumer and no other, whatever it carries; a request over TCP is
 // whoever its bearer resolves to, and nobody when it resolves to nobody.
@@ -386,6 +399,12 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 	// names is treated as revoked, and the alarm stays until an admin
 	// revokes that key (CLAUDE.md invariant 30).
 	alarms := append(s.Store.Alarms(), s.certAlarms()...)
+	// And a revocation that is not on disk yet: the key is out, and the alarm
+	// stays until the record is written.
+	alarms = append(alarms, s.Store.Unwritten()...)
+	if s.Certs != nil {
+		alarms = append(alarms, s.Certs.Unwritten()...)
+	}
 	if alarms == nil {
 		alarms = []keystore.Alarm{}
 	}
@@ -685,6 +704,10 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 				log.Printf("keyryx: the revocation of %s is not announced: %v", kid, aerr)
 			}
 		}
+		if owes(s.Store.Unwritten(), kid) {
+			refuseUnwritten(w, route, "store_failed", kid, err)
+			return
+		}
 		refuse(w, http.StatusInternalServerError, route, "store_failed", "kid", kid, "error", err.Error())
 		return
 	}
@@ -801,6 +824,22 @@ func (s *Server) revokeDelegated(w http.ResponseWriter, who, kid string) {
 		refuse(w, http.StatusNotFound, route, "kid_unknown", "kid", kid)
 		return
 	case err != nil:
+		// A revocation the disk refused still took the key out of the key
+		// set: the bus and the public copy say what the key set says.
+		if _, revoked, _ := s.Certs.Statement(kid); revoked != 0 {
+			if !s.Announce.Has(announce.KeyRevoked, kid) {
+				if aerr := s.Announce.Enqueue(announce.Revoked(st.Name, st.Kid, st.JWK.Alg)); aerr != nil {
+					log.Printf("keyryx: the revocation of %s is not announced: %v", kid, aerr)
+				}
+			}
+			if eerr := s.exported(kid, false); eerr != nil {
+				log.Printf("keyryx: the public copy of %s is not written: %v", kid, eerr)
+			}
+		}
+		if owes(s.Certs.Unwritten(), kid) {
+			refuseUnwritten(w, route, "registry_failed", kid, err)
+			return
+		}
 		refuse(w, http.StatusInternalServerError, route, "registry_failed", "kid", kid, "error", err.Error())
 		return
 	}

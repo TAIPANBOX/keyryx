@@ -63,7 +63,7 @@ Feature: The state of a key on disk is custody's own word
   Scenario: A revocation that did not write is not answered as done
     Given an active key and a disk that fails at any step of a write
     When it is revoked, then revoked again with the disk working
-    Then the first ask fails and leaves the key as it was, the second writes it, and a restart does not bring the key back
+    Then each ask with the disk failing answers an error with the key already out of use, the ask with the disk working writes it, and a restart does not bring the key back
 
   # @test:TestARevocationWhoseReplacementFailedIsCompletedByTheNextAsk
   Scenario: A revocation whose replacement did not write is completed
@@ -93,7 +93,7 @@ Feature: The state of a key on disk is custody's own word
   Scenario: A record is written when its directory is synced
     Given a key directory, or its parent, that cannot be synced
     When a key is revoked
-    Then the revocation fails and memory is unchanged
+    Then the revocation answers an error, the key is out of use at once, and the revocation is not yet taken as written
 
   # @test:TestARevocationCompletedByASecondAskAnnouncesTheReplacement
   Scenario: The bus hears of a replacement made by the second ask
@@ -118,3 +118,51 @@ Feature: The state of a key on disk is custody's own word
     Given a disk that refuses every write
     When a key is revoked
     Then the ask answers an error, the key is not published, and key_revoked is announced once
+
+  # @test:TestARevocationOfANextOrRetiredKeyThatDidNotWriteIsWrittenByTheNextAsk
+  Scenario: A next or retired key's revocation is written by the next ask
+    Given a next key, or a retired one, and a disk that fails at any step of a write
+    When it is revoked, again, and once more with the disk working
+    Then only the last ask succeeds and a restart finds the key revoked
+
+  # @test:TestAnUnwrittenRevocationIsShownAndWrittenOnTheNextUse
+  Scenario: An unwritten revocation is shown, and written on the next use
+    Given a revocation that did not write
+    When the disk works again and custody is used
+    Then the record is written without another ask, and the replacement waits for the ask that announces it
+
+  # @test:TestAFileThatCannotBeSyncedIsAFailedWrite
+  Scenario: A record's bytes are synced before it takes its name
+    Given a record that cannot be synced
+    When a rotation is asked
+    Then it answers an error and custody starts
+
+  # @test:TestADelegatedRevocationThatDidNotWriteHoldsAndIsWrittenByTheNextAsk
+  Scenario: A delegated key's revocation holds when its write fails
+    Given a certified key whose record cannot be written or whose directory cannot be synced
+    When it is revoked
+    Then the key is out of the key set at once, every ask answers an error until the record is durable, and it is never certified again
+
+  # @test:TestAnUnwrittenDelegatedRevocationIsShownAndWrittenOnUse
+  Scenario: An unwritten delegated revocation is shown and written on use
+    Given a delegated revocation that did not write
+    When the disk works again and the key set or the state is read
+    Then the record is written and nothing is owed
+
+  # @test:TestAStatementDirectoryThatCannotBeSyncedIsAFailedWrite
+  Scenario: A statement is written when its directories are synced
+    Given a statement directory, its parent or the data directory that cannot be synced
+    When a key is certified
+    Then the ask answers an error
+
+  # @test:TestADelegatedRevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced
+  Scenario: A delegated revocation the disk refused is on the bus and says so
+    Given a disk that refuses the statement's record
+    When the key is revoked
+    Then the answer says the revocation is not on disk and to ask again, and key_revoked is announced once
+
+  # @test:TestARevocationNotYetOnDiskIsSaidInTheAnswerAndTheState
+  Scenario: What is not on disk is said by the answer and the state
+    Given a disk that refuses every write
+    When a key is revoked
+    Then the answer and the state route say the revocation is not on disk, and the state stops saying it once written

@@ -56,6 +56,7 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -209,6 +210,9 @@ type Witness struct {
 	missing     map[string]bool
 	pin         []string
 	rootSaid    string
+	// recordsSaid is, per tenant, what was last said about a record directory
+	// that does not read as it did: said once, forgotten when it does again.
+	recordsSaid map[string]string
 	unsent      []Finding
 	// carried are the entries of an interval the log did not take.
 	carried []wlog.Entry
@@ -230,7 +234,7 @@ func New(cfg Config, log *wlog.Log, signer statement.Signer, keys Keys, alerts A
 	}
 	w := &Witness{cfg: cfg, log: log, signer: signer, keys: keys, alerts: alerts, now: now,
 		streams: map[string]*streamState{}, roots: map[string]*rootState{}, lastRootAt: map[string]time.Time{},
-		linesAtRoot: map[string]int64{}, missing: map[string]bool{}}
+		linesAtRoot: map[string]int64{}, missing: map[string]bool{}, recordsSaid: map[string]string{}}
 	// The log is read one entry at a time: what the rebuild holds is the
 	// state, never the log.
 	err := log.Each(func(e wlog.Entry) error {
@@ -1086,10 +1090,17 @@ records:
 func (w *Witness) root(t *tick, tn Tenant, total int64) error {
 	store, err := trailryx.ReadStore(tn.Dir)
 	if err != nil {
-		t.find(RootEquivocated, false, map[string]any{"tenant": tn.Name, "reason": "the record directory does not read as sealed segments"})
+		if w.recordsSaid[tn.Name] != "unreadable" {
+			w.recordsSaid[tn.Name] = "unreadable"
+			t.find(RootEquivocated, false, map[string]any{"tenant": tn.Name, "reason": "the record directory does not read as sealed segments"})
+		}
+		// The finding is said once; the log says it every interval.
+		log.Printf("keyryx witness: the records of %s do not read: %v", tn.Name, err)
 		return nil
 	}
 	rs := w.roots[tn.Name]
+	rootHex := hex.EncodeToString(store.Root[:])
+	differs := false
 	if rs != nil {
 		for _, seen := range rs.shards {
 			var cur *trailryx.Shard
@@ -1104,14 +1115,22 @@ func (w *Witness) root(t *tick, tn Tenant, total int64) error {
 				ok = hex.EncodeToString(r[:]) == seen.Root
 			}
 			if !ok {
-				t.find(RootEquivocated, false, map[string]any{"tenant": tn.Name, "shard": int64(seen.Shard), "segments": int64(seen.Segments),
-					"root_seen": clip(rs.root), "root_now": clip(hex.EncodeToString(store.Root[:]))})
-				rs = nil
+				if w.recordsSaid[tn.Name] != rootHex {
+					t.find(RootEquivocated, false, map[string]any{"tenant": tn.Name, "shard": int64(seen.Shard), "segments": int64(seen.Segments),
+						"root_seen": clip(rs.root), "root_now": clip(rootHex)})
+				}
+				w.recordsSaid[tn.Name], rs, differs = rootHex, nil, true
 				break
 			}
 		}
 	}
-	rootHex := hex.EncodeToString(store.Root[:])
+	if !differs {
+		delete(w.recordsSaid, tn.Name)
+	} else if store.Segments == 0 {
+		// Nothing to take the place of what was seen: it is owed every
+		// interval until the records are back.
+		log.Printf("keyryx witness: the records of %s no longer hold what was seen", tn.Name)
+	}
 	if store.Segments > 0 && (rs == nil || rs.root != rootHex) {
 		if err := w.attest(tn, store, t.now); err != nil {
 			return err

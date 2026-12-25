@@ -1,8 +1,11 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -365,5 +368,80 @@ func TestARevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced(t *testing.T) {
 	want := []announce.Announcement{announce.Rotated("wardryx-approval", s.active(t, "wardryx-approval"), first, "ES256")}
 	if !reflect.DeepEqual(s.ann.got, want) {
 		t.Fatalf("announced %v, want %v", s.ann.got, want)
+	}
+}
+
+// noWrites makes the statement directory of name take no new file.
+func noWrites(t *testing.T, dir string) (heal func()) {
+	t.Helper()
+	if os.Getuid() == 0 {
+		t.Skip("root writes a directory of mode 0500")
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	heal = func() { _ = os.Chmod(dir, 0o700) }
+	t.Cleanup(heal)
+	return heal
+}
+
+// The same for a delegated key: the ask answers an error, the key is out of
+// the key set and the bus hears it once.
+func TestADelegatedRevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced(t *testing.T) {
+	s := newDelegationStand(t)
+	k := s.start(t)
+	heal := noWrites(t, filepath.Join(filepath.Dir(s.logPath), "statements", "vouchryx-token"))
+	for ask := range 2 {
+		w, body := s.adm(t, "POST", "/v1/kids/"+k.kid+"/revoke", 0)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("ask %d: %d", ask, w.Code)
+		}
+		if d, _ := body["detail"].(string); !strings.Contains(d, "not on disk") || !strings.Contains(d, "ask again") {
+			t.Fatalf("ask %d: the answer says %q", ask, d)
+		}
+	}
+	if s.jwksKids(t, "vouchryx-token")[k.kid] {
+		t.Fatal("the revoked key is still published")
+	}
+	if want := []announce.Announcement{announce.Revoked("vouchryx-token", k.kid, "ES256")}; !reflect.DeepEqual(s.ann.got, want) {
+		t.Fatalf("announced %v, want %v once", s.ann.got, want)
+	}
+	heal()
+	s.ann.got = nil
+	if w, _ := s.adm(t, "POST", "/v1/kids/"+k.kid+"/revoke", 0); w.Code != http.StatusOK {
+		t.Fatalf("with the disk working: %d", w.Code)
+	}
+}
+
+// What is not on disk yet is said by the answer and by the state route, so an
+// operator sees the debt without the log, and it leaves the state once paid.
+func TestARevocationNotYetOnDiskIsSaidInTheAnswerAndTheState(t *testing.T) {
+	s := newStand(t)
+	first := s.active(t, "wardryx-approval")
+	restore := keystore.SetFault(func(step string) error {
+		if step == "rename" {
+			return errors.New("no space left on device")
+		}
+		return nil
+	})
+	defer restore()
+	w, body := s.adm(t, "POST", "/v1/kids/"+first+"/revoke", 0)
+	if d, _ := body["detail"].(string); w.Code != http.StatusInternalServerError || !strings.Contains(d, "not on disk") || !strings.Contains(d, "ask again") {
+		t.Fatalf("the answer: %d %v", w.Code, body)
+	}
+	owed := func() bool {
+		_, body := s.do(t, "GET", "/v1/state", "", "", "")
+		b, err := json.Marshal(body["alarms"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(string(b), `{"kid":"`+first+`","kind":"key","name":"wardryx-approval","reason":"revocation_not_durable"}`)
+	}
+	if !owed() {
+		t.Fatal("the state route does not say the revocation is not on disk")
+	}
+	restore()
+	if owed() {
+		t.Fatal("the state route still says the debt after the disk took it")
 	}
 }

@@ -581,3 +581,27 @@ Feature: An independent witness of the record
     Given a deleted stream whose checkpoint file is rewritten, cut short, emptied or replaced by a directory
     When the witness looks
     Then it says so as it would for a stream that is there, once
+
+  # @test:TestARecordDirectoryThatIsGoneIsSaidOnce
+  Scenario: A record directory that is gone is said once
+    Given a witness that attested a record directory
+    When the directory is removed, replaced by a file or emptied
+    Then it is reported once until the records are read again, and the witness's log says it every interval
+
+  # @test:TestALargeStreamThatReturnsRewrittenIsReadFromTheStart
+  Scenario: A large stream that returns is read from its first byte
+    Given a stream past the full-read size that was deleted
+    When a rewritten file returns
+    Then the rewrite is reported at once
+
+  # @test:TestAGoneCheckpointFileStaysSaidThroughARebaselineAndARestart
+  Scenario: A gone checkpoint file stays said
+    Given a deleted checkpoint file already reported
+    When its stream is cut and the witness restarts
+    Then the file is not reported again
+
+  # @test:TestAnIntervalWhoseAlertWasRefusedAnswersAnError
+  Scenario: A refused alert is the interval's error
+    Given an alert stream that refuses a finding
+    When the witness looks
+    Then every interval it waits answers an error

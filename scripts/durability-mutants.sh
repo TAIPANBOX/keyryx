@@ -9,11 +9,17 @@ exec python3 - <<'PY'
 import os, subprocess, sys
 
 W, K, A = "internal/witness/witness.go", "internal/keystore/keystore.go", "internal/api/api.go"
+C = "internal/certify/certify.go"
 once = "TestADeletedStreamIsReportedTruncatedToNothingOnce"
 ckpt = "TestADeletedCheckpointFileIsReportedOnce"
 bus = "TestAFindingReachesTheBusThoughTheAlertStreamWasDeleted"
 half = "TestAPromotionThatFailsHalfWayNeverLeavesTwoActiveKeys"
 revoke = "TestARevocationWhoseWriteFailedIsWrittenByTheNextAsk"
+held = "TestADelegatedRevocationThatDidNotWriteHoldsAndIsWrittenByTheNextAsk"
+owed = "TestAnUnwrittenDelegatedRevocationIsShownAndWrittenOnUse"
+synced = "TestAStatementDirectoryThatCannotBeSyncedIsAFailedWrite"
+said = "TestARecordDirectoryThatIsGoneIsSaidOnce"
+asked = "TestARevocationNotYetOnDiskIsSaidInTheAnswerAndTheState"
 M = [
     ("W1", W, "w.streamGone(t, name, st, cmp.Or(listErr, error(fs.ErrNotExist)))", "_ = cmp.Or(listErr, error(fs.ErrNotExist))", once),
     ("W2", W, "if st.gone || st.bytes == 0 {", "if st.bytes == 0 {", once),
@@ -51,6 +57,26 @@ M = [
     ("K5", K, "if err := syncDir(d); err != nil {", "if err := syncDir(d); false && err != nil {", "TestADirectoryThatCannotBeSyncedIsAFailedWrite"),
     ("K6", K, "[]string{dir, filepath.Dir(dir)}", "[]string{dir}", "TestADirectoryThatCannotBeSyncedIsAFailedWrite"),
     ("A1", A, "if before.State == keystore.Active || s.unreplaced[kid] {", "if before.State == keystore.Active {", "TestARevocationCompletedByASecondAskAnnouncesTheReplacement"),
+    # A delegated key's revocation follows the same rule as a held one's.
+    ("C1", C, "if err := r.persist(e); err != nil {\n\t\treturn e.st, err", "if err := r.persist(e); err != nil {\n\t\te.revoked, e.unwritten = 0, false\n\t\treturn e.st, err", held),
+    ("C2", C, "!e.stateBad && !e.unwritten {", "!e.stateBad {", held),
+    ("C3", C, "r.flushLocked()\n\t_, declared", "_, declared", owed),
+    ("C4", C, "return errors.Join(syncDir(dir), syncDir(filepath.Dir(dir)), syncDir(filepath.Dir(filepath.Dir(dir))))", "_ = syncDir(dir)\n\treturn nil", synced),
+    ("C5", C, "syncDir(dir), syncDir(filepath.Dir(dir)), syncDir(filepath.Dir(filepath.Dir(dir))))", "syncDir(dir))", synced),
+    ("A3", A, "revoked != 0 {\n\t\t\tif !s.Announce.Has", "revoked != 0 && false {\n\t\t\tif !s.Announce.Has", "TestADelegatedRevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced"),
+    # What is not on disk is said, and written once the disk works.
+    ("A4", A, "alarms = append(alarms, s.Store.Unwritten()...)", "", asked),
+    ("A5", A, "if owes(s.Store.Unwritten(), kid) {", "if false && owes(s.Store.Unwritten(), kid) {", asked),
+    ("K11", K, "asking again completes it.\n\t\t\t\tif err := s.flushLocked(name); err != nil {", "asking again completes it.\n\t\t\t\tif err := error(nil); err != nil {", "TestARevocationOfANextOrRetiredKeyThatDidNotWriteIsWrittenByTheNextAsk"),
+    ("K12", K, "_ = s.flushLocked(name)\n\t\tn := s.nextLocked(name)", "n := s.nextLocked(name)", "TestAnUnwrittenRevocationIsShownAndWrittenOnTheNextUse"),
+    ("K13", K, "if err := syncFile(tmp); err != nil {", "if err := error(nil); err != nil {", "TestAFileThatCannotBeSyncedIsAFailedWrite"),
+    # A record directory that does not read as it did is said once.
+    ("W21", W, "if w.recordsSaid[tn.Name] != \"unreadable\" {", "if true {", said),
+    ("W22", W, "if w.recordsSaid[tn.Name] != rootHex {", "if true {", said),
+    ("W23", W, "delete(w.recordsSaid, tn.Name)", "_ = differs", said),
+    ("W24", W, "st.gone, st.h, st.ckptHash = true, nil, nil", "st.gone, st.ckptHash = true, nil", "TestALargeStreamThatReturnsRewrittenIsReadFromTheStart"),
+    ("W25", W, "alertErr := errors.Join(failed, w.alert(t.findings))", "w.alert(t.findings)\n\talertErr := errors.Join(failed)", "TestAnIntervalWhoseAlertWasRefusedAnswersAnError"),
+    ("W26", W, "ckptGone := st != nil && st.ckptGone", "ckptGone := false", "TestAGoneCheckpointFileStaysSaidThroughARebaselineAndARestart"),
 ]
 want = os.environ.get("MUTANTS", "").split()
 unknown = set(want) - {m[0] for m in M}

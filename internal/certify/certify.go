@@ -114,6 +114,9 @@ type entry struct {
 	// stateBad marks a record whose state MAC did not hold: revoked in
 	// memory, alarmed, its file left as it was found.
 	stateBad bool
+	// unwritten marks a revocation memory holds and the disk may not: it is
+	// written again until it holds.
+	unwritten bool
 }
 
 type challenge struct {
@@ -447,6 +450,7 @@ func (r *Registry) Delegate(consumer, name string, req Request, record func(stat
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.flushLocked()
 	now := r.now()
 	ch, found := r.challenges[req.Challenge]
 	delete(r.challenges, req.Challenge)
@@ -579,11 +583,46 @@ func writeAtomic(dir, file string, b []byte) error {
 	if err := os.Rename(tmp.Name(), filepath.Join(dir, file)); err != nil {
 		return err
 	}
-	if d, err := os.Open(dir); err == nil { // #nosec G304 -- this service's own data directory
-		_ = d.Sync()
-		_ = d.Close()
+	// The directory, the one that names it (new with a name's first record)
+	// and the data directory that names that one: the record is written when
+	// all three are.
+	return errors.Join(syncDir(dir), syncDir(filepath.Dir(dir)), syncDir(filepath.Dir(filepath.Dir(dir))))
+}
+
+// syncDir makes a directory's entries durable. A test swaps it to see a write
+// that cannot be made durable fail; nothing else replaces it.
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir) // #nosec G304 -- this service's own data directory
+	if err != nil {
+		return err
 	}
-	return nil
+	return errors.Join(d.Sync(), d.Close())
+}
+
+// flushLocked writes every revocation that did not write. What still does not
+// stays owed, and Unwritten says it.
+func (r *Registry) flushLocked() {
+	for _, e := range r.byKid {
+		if e.unwritten && r.persist(e) == nil {
+			e.unwritten = false
+		}
+	}
+}
+
+// Unwritten lists the revocations memory holds and the disk may not, after
+// trying to write them once more.
+func (r *Registry) Unwritten() []keystore.Alarm {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.flushLocked()
+	var out []keystore.Alarm
+	for _, e := range r.byKid {
+		if e.unwritten {
+			out = append(out, keystore.Alarm{Kind: "statement", Name: e.st.Name, Kid: e.st.Kid, Reason: keystore.ReasonNotDurable})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Kid < out[j].Kid })
+	return out
 }
 
 // Published lists the key set of a delegated name: every key certified for
@@ -593,6 +632,7 @@ func writeAtomic(dir, file string, b []byte) error {
 func (r *Registry) Published(name string) ([]map[string]any, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.flushLocked()
 	_, declared := r.delegated(name)
 	entries := r.byName[name]
 	if !declared && len(entries) == 0 {
@@ -626,7 +666,10 @@ func (r *Registry) Statement(kid string) ([]byte, int64, bool) {
 	return append([]byte(nil), e.raw...), e.revoked, true
 }
 
-// Revoke takes a delegated key out of its key set for good.
+// Revoke takes a delegated key out of its key set for good. It is closed when
+// the write fails: the key is out before the disk is asked, the statement is
+// answered with the error, and no ask answers success until the record is
+// durable. A restart before that brings the key back.
 func (r *Registry) Revoke(kid string) (statement.Statement, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -634,19 +677,21 @@ func (r *Registry) Revoke(kid string) (statement.Statement, error) {
 	if e == nil {
 		return statement.Statement{}, ErrUnknownKid
 	}
-	if e.revoked != 0 && !e.stateBad {
+	if e.revoked != 0 && !e.stateBad && !e.unwritten {
 		return e.st, nil
 	}
-	was := e.revoked
 	if e.revoked == 0 {
 		e.revoked = r.now().Unix()
 	}
 	// For an alarmed statement this is the operator's acknowledgement: the
 	// record is rewritten as revoked, under a MAC, and the alarm cleared.
+	// An alarmed record is out already, on disk too: the next start finds it
+	// as bad. Anything else is owed until it is written.
+	e.unwritten = !e.stateBad
 	if err := r.persist(e); err != nil {
-		e.revoked = was
-		return statement.Statement{}, err
+		return e.st, err
 	}
+	e.unwritten = false
 	if e.stateBad {
 		// A retirement that raised the alarm goes with it: the revocation is
 		// the state now, and the file would raise the alarm again at every start.

@@ -1,7 +1,9 @@
 package witness
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -347,5 +349,137 @@ func TestACheckpointAcceptedInARebaselineReadSurvivesARestart(t *testing.T) {
 	s.restart()
 	if n := len(s.w.streams[stream].kept); kept == 0 || n != kept {
 		t.Fatalf("%d checkpoints were kept, %d after a restart", kept, n)
+	}
+}
+
+// A record directory that is gone, not to be read or emptied is said once, and
+// again only when it was read in between. The log says it for as long as it
+// lasts.
+func TestARecordDirectoryThatIsGoneIsSaidOnce(t *testing.T) {
+	for what, breakIt := range map[string]func(t *testing.T, s *stand){
+		"gone": func(t *testing.T, s *stand) { remove(t, s.records) },
+		"not a directory": func(t *testing.T, s *stand) {
+			remove(t, s.records)
+			write(t, s.records, []byte("x"))
+		},
+		"emptied": func(t *testing.T, s *stand) {
+			remove(t, s.records)
+			if err := os.Mkdir(s.records, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(what, func(t *testing.T) {
+			s := newStand(t, nil)
+			back := func() {
+				t.Helper()
+				remove(t, s.records)
+				if err := os.Mkdir(s.records, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeManifest(t, s.records, 0, 1, nil)
+				writeManifest(t, s.records, 0, 2, nil)
+			}
+			var logged bytes.Buffer
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			// said counts the findings of n intervals, each of which has to
+			// say in the log that the records do not read.
+			said := func(n int) (found int) {
+				t.Helper()
+				for i := range n {
+					logged.Reset()
+					got := s.tick()
+					if !strings.Contains(logged.String(), "the records of acme") {
+						t.Errorf("interval %d: the log says %q", i, logged.String())
+					}
+					for _, f := range got {
+						if f.Type != RootEquivocated || f.Data["tenant"] != "acme" {
+							t.Fatalf("interval %d: %+v", i, f)
+						}
+						found++
+					}
+				}
+				return found
+			}
+			back()
+			s.tick()
+			breakIt(t, s)
+			if n := said(4); n != 1 {
+				t.Fatalf("said %d times in four intervals", n)
+			}
+			// In the same process: what was said is forgotten with the read.
+			back()
+			for range 2 {
+				if got := s.tick(); len(got) != 0 {
+					t.Fatalf("the directory is back: %+v", got)
+				}
+			}
+			breakIt(t, s)
+			if n := said(3); n != 1 {
+				t.Fatalf("gone a second time: said %d times", n)
+			}
+			_ = s.log.Close()
+			s.restart()
+			if n := said(3); n != 1 {
+				t.Fatalf("after a restart: said %d times", n)
+			}
+		})
+	}
+}
+
+// Past FullBytes an interval reads only what is new. A file that was gone is
+// read from its first byte when it returns.
+func TestALargeStreamThatReturnsRewrittenIsReadFromTheStart(t *testing.T) {
+	s := newStand(t, func(c *Config) { c.FullBytes = 1; c.FullInterval = time.Hour })
+	s.emit(stream, 4)
+	s.tick()
+	ls := s.lines(stream)
+	remove(t, s.streamPath(stream))
+	if n := len(gone(s.tick())); n != 1 {
+		t.Fatalf("control: %d", n)
+	}
+	rewritten := relinked(t, ls, 0, func(m map[string]any) { m["type"] = "policy_block" })
+	s.rewrite(stream, rewritten)
+	if got := types(s.tick()); got[StreamRewritten].Type == "" {
+		t.Fatalf("a file that returned rewritten: %+v", got)
+	}
+}
+
+// The checkpoint file said to be gone stays said through a rebaseline of its
+// stream and a restart.
+func TestAGoneCheckpointFileStaysSaidThroughARebaselineAndARestart(t *testing.T) {
+	s := seen(t)
+	remove(t, filepath.Join(s.ckpts, stream+".ckpt.ndjson"))
+	if n := len(gone(s.tick())); n != 1 {
+		t.Fatalf("control: %d", n)
+	}
+	s.rewrite(stream, s.lines(stream)[:2])
+	if got := types(s.tick()); got[StreamTruncated].Type == "" {
+		t.Fatalf("control, a shorter stream: %+v", got)
+	}
+	_ = s.log.Close()
+	s.restart()
+	quiet(t, s, "after a rebaseline and a restart")
+}
+
+// An alerter that refuses is said by the interval's error, every interval the
+// finding waits.
+func TestAnIntervalWhoseAlertWasRefusedAnswersAnError(t *testing.T) {
+	s := seen(t)
+	_ = s.log.Close()
+	l, err := wlog.Open(s.wdata, statement.StoreKeys(s.store, wlog.KeyES384, wlog.KeyMLDSA), s.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.w, err = New(s.cfg, l, s.store, s.keys, refusing{}, s.clock); err != nil {
+		t.Fatal(err)
+	}
+	remove(t, s.streamPath(stream))
+	for i := range 2 {
+		s.now = s.now.Add(time.Minute)
+		if _, err := s.w.Tick(); err == nil || !strings.Contains(err.Error(), "the alert stream is gone") {
+			t.Fatalf("interval %d: %v", i, err)
+		}
 	}
 }

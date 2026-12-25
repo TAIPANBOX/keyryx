@@ -553,6 +553,25 @@ func SetFault(f func(step string) error) (restore func()) {
 	return func() { fault = old }
 }
 
+// ReasonNotDurable is the alarm reason of a revocation that is not on disk.
+const ReasonNotDurable = "revocation_not_durable"
+
+// Unwritten lists the revocations memory holds and the disk may not.
+func (s *Store) Unwritten() []Alarm {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Alarm
+	for name, hs := range s.keys {
+		for _, h := range hs {
+			if h.unwritten {
+				out = append(out, Alarm{Kind: "key", Name: name, Kid: h.rec.Kid, Reason: ReasonNotDurable})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Kid < out[j].Kid })
+	return out
+}
+
 // flushLocked writes every revocation of name that did not write. A record
 // still saying active or next on disk beside a new one is two of them, and the
 // next start refuses that.
@@ -635,7 +654,7 @@ func (s *Store) write(h *held, rec Record) (renamed bool, err error) {
 		_ = tmp.Close()
 		return false, err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := syncFile(tmp); err != nil {
 		_ = tmp.Close()
 		return false, err
 	}
@@ -663,6 +682,10 @@ func (s *Store) write(h *held, rec Record) (renamed bool, err error) {
 	}
 	return true, nil
 }
+
+// syncFile makes a record's bytes durable. A test swaps it, as it does
+// syncDir.
+var syncFile = func(f *os.File) error { return f.Sync() }
 
 // syncDir makes the names in dir durable.
 var syncDir = func(dir string) error {
@@ -693,10 +716,15 @@ func (s *Store) nextLocked(name string) *held {
 	return nil
 }
 
-// tick promotes every next key whose activation time has come.
+// tick writes what a revocation still owes the disk, and promotes every next
+// key whose activation time has come.
 func (s *Store) tick() error {
 	now := s.now().Unix()
 	for name := range s.keys {
+		// What does not write stays owed (Unwritten); it stops no other name.
+		// The replacement of a revoked active key is left to the next ask,
+		// which announces it.
+		_ = s.flushLocked(name)
 		n := s.nextLocked(name)
 		if n == nil || n.rec.ActivateAt > now {
 			continue
