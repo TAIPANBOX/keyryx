@@ -1,0 +1,263 @@
+package keystore
+
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/TAIPANBOX/keyryx/internal/policy"
+)
+
+// A write that fails half way must leave memory and disk agreeing with each
+// other, and a restart must find a store it opens. Each step of the write is
+// failed in turn.
+
+var steps = []string{"mkdir", "create", "write", "sync", "close", "rename", "dirsync"}
+
+var errDisk = errors.New("no space left on device")
+
+// failNth fails the nth time (from 0) step is reached, and counts in hit.
+func failNth(t *testing.T, step string, nth int) (hit *bool) {
+	t.Helper()
+	hit = new(bool)
+	seen := 0
+	old := fault
+	fault = func(s string) error {
+		if s == step {
+			if seen == nth {
+				seen++
+				*hit = true
+				return errDisk
+			}
+			seen++
+		}
+		return nil
+	}
+	t.Cleanup(func() { fault = old })
+	return hit
+}
+
+func heal() { fault = func(string) error { return nil } }
+
+// atMostOne opens the directory again, as a restart does, and checks that no
+// name holds two active or two next keys.
+func atMostOne(t *testing.T, dir string, c *clock) *Store {
+	t.Helper()
+	s, err := Open(dir, rootA, declared, c.Now)
+	if err != nil {
+		t.Fatalf("custody does not start after the failed write: %v", err)
+	}
+	for _, k := range declared {
+		n := map[State]int{}
+		for _, r := range s.Inventory() {
+			if r.Name == k.Name {
+				n[r.State]++
+			}
+		}
+		if n[Active] != 1 || n[Next] > 1 {
+			t.Fatalf("%s after a restart: %v", k.Name, n)
+		}
+	}
+	return s
+}
+
+func stateOf(s *Store, kid string) State {
+	for _, r := range s.Inventory() {
+		if r.Kid == kid {
+			return r.State
+		}
+	}
+	return ""
+}
+
+func TestARevocationWhoseWriteFailedIsWrittenByTheNextAsk(t *testing.T) {
+	for _, step := range steps {
+		t.Run(step, func(t *testing.T) {
+			dir, c := dataDir(t), &clock{t0}
+			s := open(t, dir, rootA, declared, c)
+			kid := activeKid(t, s, "approval")
+			hit := failNth(t, step, 0)
+			if _, err := s.Revoke(kid); err == nil {
+				t.Fatal("a revocation that did not write answered success")
+			}
+			if !*hit {
+				t.Fatal("the step was never reached, so this measured nothing")
+			}
+			if got := stateOf(s, kid); got != Active {
+				t.Fatalf("memory holds the key %s though the write failed", got)
+			}
+			heal()
+			if _, err := s.Revoke(kid); err != nil {
+				t.Fatalf("the second ask: %v", err)
+			}
+			again := atMostOne(t, dir, c)
+			if got := stateOf(again, kid); got != Revoked {
+				t.Fatalf("after a restart the revoked key is %s", got)
+			}
+		})
+	}
+}
+
+// The write of the revocation holds and the write of the replacement fails:
+// the next ask makes the replacement, with a next key or without one.
+func TestARevocationWhoseReplacementFailedIsCompletedByTheNextAsk(t *testing.T) {
+	for _, rotated := range []bool{true, false} {
+		for _, step := range steps {
+			dir, c := dataDir(t), &clock{t0}
+			s := open(t, dir, rootA, declared, c)
+			kid := activeKid(t, s, "approval")
+			if rotated {
+				if _, err := s.Rotate("approval", time.Hour); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hit := failNth(t, step, 1)
+			_, err := s.Revoke(kid)
+			if !*hit {
+				t.Fatalf("%s rotated=%v: the replacement's write was never reached", step, rotated)
+			}
+			if err == nil {
+				t.Fatalf("%s rotated=%v: a revocation with no replacement answered success", step, rotated)
+			}
+			// A restart at once finds a store it opens, and the key stays out.
+			if got := stateOf(atMostOne(t, dir, c), kid); got != Revoked {
+				t.Fatalf("%s rotated=%v: after a restart the key is %s", step, rotated, got)
+			}
+			// The same ask again, on a copy of the same failure without the
+			// restart in between.
+			dir = dataDir(t)
+			s = open(t, dir, rootA, declared, c)
+			kid = activeKid(t, s, "approval")
+			if rotated {
+				if _, err := s.Rotate("approval", time.Hour); err != nil {
+					t.Fatal(err)
+				}
+			}
+			failNth(t, step, 1)
+			_, _ = s.Revoke(kid)
+			heal()
+			if _, err := s.Revoke(kid); err != nil {
+				t.Fatalf("%s rotated=%v: the second ask: %v", step, rotated, err)
+			}
+			if _, err := s.Sign("approval", []byte("x")); err != nil {
+				t.Fatalf("%s rotated=%v: nothing signs after the second ask: %v", step, rotated, err)
+			}
+			if got := stateOf(atMostOne(t, dir, c), kid); got != Revoked {
+				t.Fatalf("%s rotated=%v: the key is %s", step, rotated, got)
+			}
+		}
+	}
+}
+
+// A promotion writes two records; failing either leaves at most one active
+// key, on disk and in memory, and the next use finishes it.
+func TestAPromotionThatFailsHalfWayNeverLeavesTwoActiveKeys(t *testing.T) {
+	for nth := range 2 {
+		for _, step := range steps {
+			dir, c := dataDir(t), &clock{t0}
+			s := open(t, dir, rootA, declared, c)
+			old := activeKid(t, s, "approval")
+			next, err := s.Rotate("approval", time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.now = t0.Add(time.Hour)
+			hit := failNth(t, step, nth)
+			_, _ = s.Sign("approval", []byte("x"))
+			if !*hit {
+				t.Fatalf("%s write %d: never reached", step, nth)
+			}
+			// The retry while the process lives, then the restart.
+			heal()
+			sig, err := s.Sign("approval", []byte("x"))
+			if err != nil || sig.Kid != next.Kid {
+				t.Fatalf("%s write %d: after the fault signs %s, %v; want %s", step, nth, sig.Kid, err, next.Kid)
+			}
+			again := atMostOne(t, dir, c)
+			if stateOf(again, old) != Retired || stateOf(again, next.Kid) != Active {
+				t.Fatalf("%s write %d: old %s, new %s", step, nth, stateOf(again, old), stateOf(again, next.Kid))
+			}
+			// And a restart with no retry at all.
+			dir = dataDir(t)
+			c.now = t0
+			s = open(t, dir, rootA, declared, c)
+			if _, err := s.Rotate("approval", time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			c.now = t0.Add(time.Hour)
+			failNth(t, step, nth)
+			_, _ = s.Sign("approval", []byte("x"))
+			heal()
+			atMostOne(t, dir, c)
+		}
+	}
+}
+
+// A rotation that failed leaves no next key behind, so the next rotation
+// does not make a second one.
+func TestARotationWhoseWriteFailedLeavesNoSecondNextKey(t *testing.T) {
+	for _, step := range steps {
+		dir, c := dataDir(t), &clock{t0}
+		s := open(t, dir, rootA, declared, c)
+		hit := failNth(t, step, 0)
+		if _, err := s.Rotate("approval", time.Hour); err == nil {
+			t.Fatalf("%s: a rotation that did not write answered success", step)
+		}
+		if !*hit {
+			t.Fatalf("%s: never reached", step)
+		}
+		heal()
+		atMostOne(t, dir, c)
+		if _, err := s.Rotate("approval", time.Hour); err != nil {
+			t.Fatalf("%s: the second ask: %v", step, err)
+		}
+		atMostOne(t, dir, c)
+	}
+}
+
+// The first key of a name: a failed creation refuses the open, and the next
+// open makes exactly one.
+func TestAFirstKeyWhoseWriteFailedIsMadeByTheNextStart(t *testing.T) {
+	for _, step := range steps {
+		dir, c := dataDir(t), &clock{t0}
+		hit := failNth(t, step, 0)
+		if _, err := Open(dir, rootA, []policy.Key{declared[0]}, c.Now); err == nil {
+			t.Fatalf("%s: custody started with a key it did not write", step)
+		}
+		if !*hit {
+			t.Fatalf("%s: never reached", step)
+		}
+		heal()
+		atMostOne(t, dir, c)
+	}
+}
+
+// A record is not written until the directory that names it is synced, and
+// its parent, which names a new key's directory.
+func TestADirectoryThatCannotBeSyncedIsAFailedWrite(t *testing.T) {
+	dir, c := dataDir(t), &clock{t0}
+	s := open(t, dir, rootA, declared, c)
+	kid := activeKid(t, s, "approval")
+	old := syncDir
+	t.Cleanup(func() { syncDir = old })
+	keys := filepath.Join(dir, "keys")
+	for _, failing := range []string{filepath.Join(keys, "approval"), keys} {
+		syncDir = func(d string) error {
+			if d == failing {
+				return errDisk
+			}
+			return old(d)
+		}
+		if _, err := s.Revoke(kid); !errors.Is(err, errDisk) {
+			t.Fatalf("a sync of %s that failed answered %v", failing, err)
+		}
+		if got := stateOf(s, kid); got != Active {
+			t.Fatalf("memory holds the key %s though the write is not durable", got)
+		}
+	}
+	syncDir = old
+	if _, err := s.Revoke(kid); err != nil {
+		t.Fatal(err)
+	}
+}

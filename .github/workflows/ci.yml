@@ -75,6 +75,8 @@ jobs:
         run: ./scripts/compat-surface.sh
       - name: every text in a diagram fits its box
         run: ./scripts/svg-text-fit.sh
+      - name: a silent witness or an unwritten revocation is caught by a test
+        run: ./scripts/durability-mutants.sh
       - name: the gates have teeth
         run: ./scripts/gates-have-teeth.sh
 

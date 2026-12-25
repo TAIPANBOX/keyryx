@@ -519,64 +519,135 @@ func (s *Store) generateLocked(name string, alg policy.Alg, state State, activat
 		return nil, err
 	}
 	h.rec.Kid = kid
-	if err := s.persist(h); err != nil {
+	if renamed, err := s.write(h, h.rec); err != nil {
+		// Nothing of a key that was not made stays behind: a second ask would
+		// put another beside it, two active or two next, and the next start
+		// refuses that. A file that cannot be taken back is held as written,
+		// so memory says what the disk says.
+		if renamed && os.Remove(s.recordPath(h.rec)) != nil {
+			s.keys[name] = append(s.keys[name], h)
+		}
 		return nil, err
 	}
 	s.keys[name] = append(s.keys[name], h)
 	return h, nil
 }
 
-// persist writes a record atomically: a temporary file, synced, renamed over
-// the record, the directory synced, so a crash leaves the old record or the
-// new one and never half of either.
-func (s *Store) persist(h *held) error {
+// fault is where a test makes one step of a record's write fail; it does
+// nothing otherwise.
+var fault = func(step string) error { return nil }
+
+// SetFault makes every record write ask f before each of its steps and fail
+// with what f answers, until the returned restore is called. It is for the
+// tests of this and of the packages over the store; nothing else calls it.
+func SetFault(f func(step string) error) (restore func()) {
+	old := fault
+	fault = f
+	return func() { fault = old }
+}
+
+// save writes rec as h's record and only then holds it: memory never says
+// what the disk may not.
+func (s *Store) save(h *held, rec Record) error {
+	if _, err := s.write(h, rec); err != nil {
+		return err
+	}
+	h.rec = rec
+	return nil
+}
+
+func (s *Store) recordPath(rec Record) string {
+	return filepath.Join(s.dir, "keys", rec.Name, fileName(rec.Kid))
+}
+
+// write writes rec atomically: a temporary file, synced, renamed over the
+// record, the directory and its parent synced, so a crash leaves the old
+// record or the new one and never half of either. renamed reports that the
+// new record is in place even though err is not nil: it is visible, and not
+// known to be durable.
+func (s *Store) write(h *held, rec Record) (renamed bool, err error) {
 	priv, err := h.privateBytes()
 	if err != nil {
-		return err
+		return false, err
 	}
-	nonce, wrapped, err := s.wrap(h.rec.Name, h.rec.Kid, h.rec.Alg, priv)
+	nonce, wrapped, err := s.wrap(rec.Name, rec.Kid, rec.Alg, priv)
 	clear(priv)
 	if err != nil {
-		return err
+		return false, err
 	}
-	f := recordFile{V: recordVersion, Name: h.rec.Name, Kid: h.rec.Kid, Alg: string(h.rec.Alg), State: string(h.rec.State),
-		Created: h.rec.Created, ActivateAt: h.rec.ActivateAt, Retired: h.rec.Retired, Revoked: h.rec.Revoked,
-		Public:  base64.RawURLEncoding.EncodeToString(h.rec.Public),
+	f := recordFile{V: recordVersion, Name: rec.Name, Kid: rec.Kid, Alg: string(rec.Alg), State: string(rec.State),
+		Created: rec.Created, ActivateAt: rec.ActivateAt, Retired: rec.Retired, Revoked: rec.Revoked,
+		Public:  base64.RawURLEncoding.EncodeToString(rec.Public),
 		Nonce:   base64.RawURLEncoding.EncodeToString(nonce),
 		Wrapped: base64.RawURLEncoding.EncodeToString(wrapped)}
 	f.MAC = base64.RawURLEncoding.EncodeToString(s.keyMAC(f))
 	b, err := json.Marshal(f)
 	if err != nil {
-		return err
+		return false, err
 	}
-	dir := filepath.Join(s.dir, "keys", h.rec.Name)
+	dir := filepath.Dir(s.recordPath(rec))
+	if err := fault("mkdir"); err != nil {
+		return false, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return false, err
+	}
+	if err := fault("create"); err != nil {
+		return false, err
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
+	if err := fault("write"); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
 	if _, err := tmp.Write(b); err != nil {
 		_ = tmp.Close()
-		return err
+		return false, err
+	}
+	if err := fault("sync"); err != nil {
+		_ = tmp.Close()
+		return false, err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return false, err
+	}
+	if err := fault("close"); err != nil {
+		_ = tmp.Close()
+		return false, err
 	}
 	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := fault("rename"); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmp.Name(), s.recordPath(rec)); err != nil {
+		return false, err
+	}
+	if err := fault("dirsync"); err != nil {
+		return true, err
+	}
+	// The parent too: a name's first record makes its directory.
+	for _, d := range []string{dir, filepath.Dir(dir)} {
+		if err := syncDir(d); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// syncDir makes the names in dir durable.
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir) // #nosec G304 -- this service's own key directory
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, fileName(h.rec.Kid))); err != nil {
-		return err
-	}
-	if d, err := os.Open(dir); err == nil { // #nosec G304 -- this service's own key directory
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return errors.Join(d.Sync(), d.Close())
 }
 
 // --- life of a key --------------------------------------------------------------
@@ -615,14 +686,35 @@ func (s *Store) tick() error {
 }
 
 func (s *Store) promoteLocked(name string, n *held, now int64) error {
+	// The old key leaves on disk first: a failure between the two writes
+	// leaves no active key, never two.
 	if a := s.activeLocked(name); a != nil {
-		a.rec.State, a.rec.Retired = Retired, now
-		if err := s.persist(a); err != nil {
+		rec := a.rec
+		rec.State, rec.Retired = Retired, now
+		if err := s.save(a, rec); err != nil {
 			return err
 		}
 	}
-	n.rec.State, n.rec.ActivateAt = Active, now
-	return s.persist(n)
+	rec := n.rec
+	rec.State, rec.ActivateAt = Active, now
+	return s.save(n, rec)
+}
+
+// replaceLocked gives name an active key when it has none: the next one,
+// promoted at once, or for a declared name a fresh one.
+func (s *Store) replaceLocked(name string, now int64) error {
+	if s.activeLocked(name) != nil {
+		return nil
+	}
+	if n := s.nextLocked(name); n != nil {
+		return s.promoteLocked(name, n, now)
+	}
+	if alg, ok := s.declared[name]; ok {
+		if _, err := s.generateLocked(name, alg, Active, 0); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Sign signs statement with the active key of name.
@@ -847,13 +939,19 @@ func (s *Store) Revoke(kid string) (Record, error) {
 			if h.rec.Kid != kid {
 				continue
 			}
+			now := s.now().Unix()
 			if h.rec.State == Revoked && !h.stateBad {
+				// An earlier revocation may have failed to make the
+				// replacement: asking again completes it.
+				if err := s.replaceLocked(name, now); err != nil {
+					return Record{}, err
+				}
 				return h.rec, nil
 			}
 			if h.stateBad {
 				// An operator revoking an alarmed key acknowledges the
 				// alarm: the record is rewritten as revoked, under a MAC.
-				if err := s.persist(h); err != nil {
+				if err := s.save(h, h.rec); err != nil {
 					return Record{}, err
 				}
 				h.stateBad = false
@@ -867,20 +965,14 @@ func (s *Store) Revoke(kid string) (Record, error) {
 				return h.rec, nil
 			}
 			wasActive := h.rec.State == Active
-			now := s.now().Unix()
-			h.rec.State, h.rec.Revoked = Revoked, now
-			if err := s.persist(h); err != nil {
+			rec := h.rec
+			rec.State, rec.Revoked = Revoked, now
+			if err := s.save(h, rec); err != nil {
 				return Record{}, err
 			}
 			if wasActive {
-				if n := s.nextLocked(name); n != nil {
-					if err := s.promoteLocked(name, n, now); err != nil {
-						return Record{}, err
-					}
-				} else if alg, ok := s.declared[name]; ok {
-					if _, err := s.generateLocked(name, alg, Active, 0); err != nil {
-						return Record{}, err
-					}
+				if err := s.replaceLocked(name, now); err != nil {
+					return Record{}, err
 				}
 			}
 			return h.rec, nil

@@ -292,6 +292,29 @@ docs or commit messages, as tooling for acting against anyone else.
     `TestCheckpointsLeftBehindAreAnsweredInOnePass`,
     `TestALineCrossingTheBoundInAnyPieceIsHashedWhole`)*
 
+    **A file that is not there is a file truncated to nothing.** `@decided
+    2026-12-25`: the witness remembers the streams it read (its log), and a
+    stream or checkpoint file it read that is gone, no longer a regular file or
+    cannot be opened is `witness_stream_truncated` with `bytes_now` 0, the
+    registered type, once until the file is back; a file that never held a
+    byte raises nothing. What was read is kept, so the file that returns is
+    held to it. An events directory that cannot be listed does that for every
+    stream and every interval answers an error. A finding the alert stream
+    refuses is retried (at most `MaxUnsent`, in memory), and an alert stream
+    deleted or replaced under the witness is opened again. *(tests:
+    `TestADeletedStreamIsReportedTruncatedToNothingOnce`,
+    `TestAStreamDeletedWhileTheWitnessWasDownIsReported`,
+    `TestADeletedCheckpointFileIsReportedOnce`,
+    `TestAStreamThatComesBackIsHeldToWhatWasSeen`,
+    `TestAStreamNeverSeenOrNeverWrittenIsNotReportedGone`,
+    `TestAStreamReplacedByWhatIsNoFileIsReported`,
+    `TestAStreamOrCheckpointFileThatCannotBeReadIsReported`,
+    `TestAnEventsDirectoryGoneOrUnreadableIsNotSilent`,
+    `TestAFindingReachesTheBusThoughTheAlertStreamWasDeleted`,
+    `TestFindingsWaitingForTheAlertStreamAreBounded`,
+    `TestACheckpointAcceptedInARebaselineReadSurvivesARestart`; mutants:
+    `scripts/durability-mutants.sh`)*
+
 32. **A checkpoint is checked by SPEC 6.5.1 format v1, step by step.** Its
     own RFC 8785 form and nothing else; its signature under a key a statement
     both halves of the delegation root signed, valid at the record's `at` and
@@ -584,6 +607,27 @@ docs or commit messages, as tooling for acting against anyone else.
     `TestTheStatementsDirectoryIsCustodysOwnAndApart`, in `internal/config`;
     `TestTheBuiltCustodyPublishesItsStatementsForAReaderOnTheMachine`)*
 
+45. **A key's record is on disk before memory says it.** `@decided 2026-12-25`:
+    every change of a held key (revocation, the two writes of a promotion, a
+    new key) writes first, atomically (temporary file, file synced, renamed,
+    directory and its parent synced, every error returned), and only then
+    changes what custody holds, so an ask that failed is written by the next
+    one and never answered as done from memory. A promotion retires the old
+    key before it activates the new one, so a failure between them leaves no
+    active key and never two; asking to revoke a revoked key again makes the
+    replacement it may still lack, and the bus hears of it. A new key whose
+    write failed after the rename is removed, so no name gains a second next
+    or active key. The other side of writing first: a revocation the disk
+    refuses leaves the key signing, and the answer says it failed. *(tests:
+    `TestARevocationWhoseWriteFailedIsWrittenByTheNextAsk`,
+    `TestARevocationWhoseReplacementFailedIsCompletedByTheNextAsk`,
+    `TestAPromotionThatFailsHalfWayNeverLeavesTwoActiveKeys`,
+    `TestARotationWhoseWriteFailedLeavesNoSecondNextKey`,
+    `TestAFirstKeyWhoseWriteFailedIsMadeByTheNextStart`,
+    `TestADirectoryThatCannotBeSyncedIsAFailedWrite`,
+    `TestARevocationCompletedByASecondAskAnnouncesTheReplacement`; mutants:
+    `scripts/durability-mutants.sh`)*
+
 ## What must never be added without a conversation
 
 - **A route on any request path**: anything a door, a policy decision point or
@@ -632,6 +676,7 @@ go build ./...
 ./scripts/private-keys-stay-in-the-store.sh
 ./scripts/compat-surface.sh
 ./scripts/svg-text-fit.sh
+./scripts/durability-mutants.sh
 ./scripts/gates-have-teeth.sh   # needs a clean tree; run it after committing
 ```
 

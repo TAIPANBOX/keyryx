@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"reflect"
 	"strings"
@@ -287,5 +288,41 @@ func TestAnAdminChangeWhoseUseLogDidNotWriteIsStillAnnounced(t *testing.T) {
 	}
 	if want := []announce.Announcement{announce.Rotated("wardryx-approval", next.Kid, first, "ES256")}; !reflect.DeepEqual(s.ann.got, want) {
 		t.Fatalf("a use log that did not write cost the announcement: %v", s.ann.got)
+	}
+}
+
+// A revocation whose replacement did not write answers an error and stands.
+// Asked again, the replacement is made, and the bus hears of the revocation
+// and of the rotation, once each.
+func TestARevocationCompletedByASecondAskAnnouncesTheReplacement(t *testing.T) {
+	s := newStand(t)
+	first := s.active(t, "wardryx-approval")
+	writes := 0
+	restore := keystore.SetFault(func(step string) error {
+		if step != "rename" {
+			return nil
+		}
+		if writes++; writes == 2 {
+			return errors.New("no space left on device")
+		}
+		return nil
+	})
+	w, _ := s.adm(t, "POST", "/v1/kids/"+first+"/revoke", 0)
+	restore()
+	if w.Code != http.StatusInternalServerError || writes != 2 {
+		t.Fatalf("a revocation whose replacement did not write: %d after %d writes", w.Code, writes)
+	}
+	s.ann.got = nil
+	if w, _ := s.adm(t, "POST", "/v1/kids/"+first+"/revoke", 0); w.Code != http.StatusOK {
+		t.Fatalf("the second ask: %d", w.Code)
+	}
+	fresh := s.active(t, "wardryx-approval")
+	want := []announce.Announcement{announce.Revoked("wardryx-approval", first, "ES256"), announce.Rotated("wardryx-approval", fresh, first, "ES256")}
+	if !reflect.DeepEqual(s.ann.got, want) {
+		t.Fatalf("the second ask announced %v, want %v", s.ann.got, want)
+	}
+	s.ann.got = nil
+	if w, _ := s.adm(t, "POST", "/v1/kids/"+first+"/revoke", 0); w.Code != http.StatusOK || len(s.ann.got) != 0 {
+		t.Fatalf("a third ask: %d, announced %v", w.Code, s.ann.got)
 	}
 }

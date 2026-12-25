@@ -102,15 +102,18 @@ type Announcer interface {
 
 // Server holds what the handlers need.
 type Server struct {
-	Policy       *policy.Policy
-	Store        *keystore.Store
-	Certs        *certify.Registry
-	Log          *uselog.Log
-	Auth         *auth.Verifier
-	Announce     Announcer
-	Export       Exporter // nil when KEYRYX_STATEMENTS_DIR is not set
-	AdminUID     int
-	adminMu      sync.Mutex // one admin change at a time, so each is announced once
+	Policy   *policy.Policy
+	Store    *keystore.Store
+	Certs    *certify.Registry
+	Log      *uselog.Log
+	Auth     *auth.Verifier
+	Announce Announcer
+	Export   Exporter // nil when KEYRYX_STATEMENTS_DIR is not set
+	AdminUID int
+	adminMu  sync.Mutex // one admin change at a time, so each is announced once
+	// unreplaced are the active keys whose revocation answered an error: the
+	// ask that completes it announces the replacement. Guarded by adminMu.
+	unreplaced   map[string]bool
 	PublishAhead time.Duration
 	Now          func() time.Time
 	Version      string
@@ -659,6 +662,12 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusNotFound, route, "kid_unknown", "kid", kid)
 		return
 	case err != nil:
+		if before.State == keystore.Active {
+			if s.unreplaced == nil {
+				s.unreplaced = map[string]bool{}
+			}
+			s.unreplaced[kid] = true
+		}
 		refuse(w, http.StatusInternalServerError, route, "store_failed", "kid", kid, "error", err.Error())
 		return
 	}
@@ -666,7 +675,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 	if !s.Announce.Has(announce.KeyRevoked, kid) {
 		as = append(as, announce.Revoked(rec.Name, rec.Kid, string(rec.Alg)))
 	}
-	if before.State == keystore.Active {
+	if before.State == keystore.Active || s.unreplaced[kid] {
 		if now := s.activeKid(rec.Name); now != "" && now != kid && !s.Announce.Has(announce.KeyRotated, now) {
 			as = append(as, announce.Rotated(rec.Name, now, kid, string(rec.Alg)))
 		}

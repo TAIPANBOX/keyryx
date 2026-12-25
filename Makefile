@@ -12,3 +12,4 @@ gates:
 	./scripts/private-keys-stay-in-the-store.sh
 	./scripts/compat-surface.sh
 	./scripts/svg-text-fit.sh
+	./scripts/durability-mutants.sh
