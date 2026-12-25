@@ -491,3 +491,117 @@ Feature: An independent witness of the record
     Given the built custody certifying a producer's delegated checkpoint key through agent-stack-go's keyclient, and the producer writing its stream and signed checkpoints with agent-stack-go's writer
     When the built witness reads the stream, its checkpoints and the key's statement from custody, and later a covered line is rewritten and the next one re-linked
     Then it logs every checkpoint as accepted and raises nothing on the honest stream, and raises a high finding on the rewrite, which the chain alone accepts
+
+  # @test:TestADeletedStreamIsReportedTruncatedToNothingOnce
+  Scenario: A deleted stream is a stream truncated to nothing, said once
+    Given a stream the witness has read
+    When its file is deleted
+    Then one high witness_stream_truncated says it holds 0 bytes, and no later interval or restart says it again
+
+  # @test:TestAStreamDeletedWhileTheWitnessWasDownIsReported
+  Scenario: A stream deleted while the witness was down is reported
+    Given a stream the witness read before it stopped
+    When the file is deleted and the witness starts again
+    Then its first interval reports it
+
+  # @test:TestADeletedCheckpointFileIsReportedOnce
+  Scenario: A deleted checkpoint file is reported once
+    Given a stream whose checkpoint file the witness has read
+    When the file is deleted, put back, deleted again and put back rewritten
+    Then each deletion is one witness_stream_truncated naming the file, and the rewritten one is refused
+
+  # @test:TestAStreamThatComesBackIsHeldToWhatWasSeen
+  Scenario: A stream that returns is held to what was read
+    Given a deleted stream the witness has reported
+    When the same bytes are put back, and later a rewritten stream
+    Then the same bytes raise nothing and the rewrite is witness_stream_rewritten
+
+  # @test:TestAStreamNeverSeenOrNeverWrittenIsNotReportedGone
+  Scenario: What never held a byte is not reported gone
+    Given an empty stream file
+    When it is removed
+    Then nothing is raised
+
+  # @test:TestAStreamReplacedByWhatIsNoFileIsReported
+  Scenario: A stream replaced by a link is gone
+    Given a stream the witness has read
+    When a symbolic link to another stream takes its name
+    Then it is reported truncated to nothing
+
+  # @test:TestAStreamOrCheckpointFileThatCannotBeReadIsReported
+  Scenario: A file that cannot be read is not a quiet file
+    Given a stream or checkpoint file the witness has read
+    When it can no longer be opened
+    Then it is reported once, and nothing more when it can be read again unchanged
+
+  # @test:TestAnEventsDirectoryGoneOrUnreadableIsNotSilent
+  Scenario: A missing or unreadable events directory is never all well
+    Given a witness that has read two streams
+    When the directory is removed or can no longer be listed
+    Then both streams are reported once, every interval answers an error, and what was found is under a signed head
+
+  # @test:TestAFindingReachesTheBusThoughTheAlertStreamWasDeleted
+  Scenario: Deleting the alert stream does not swallow the finding
+    Given the witness's own alert stream in the events directory
+    When the stream, or the whole directory, is deleted and the directory is back
+    Then the alert stream is made again and holds the finding once
+
+  # @test:TestFindingsWaitingForTheAlertStreamAreBounded
+  Scenario: Findings waiting for the alert stream are bounded
+    Given an alert stream that refuses every finding
+    When more than the bound are raised
+    Then the newest up to the bound wait and an error is answered
+
+  # @test:TestACheckpointAcceptedInARebaselineReadSurvivesARestart
+  Scenario: A checkpoint accepted while a stream is read anew is kept
+    Given a stream cut short with a new checkpoint over what is left
+    When the witness reads it and starts again
+    Then the checkpoint is still kept
+
+  # @test:TestAnAlertStreamSwappedForALinkIsNotWrittenThrough
+  Scenario: A link at the alert stream's name is never written through
+    Given a symbolic or hard link to another file at the alert stream's name
+    When the witness starts, or writes a finding
+    Then it answers an error and the other file is untouched
+
+  # @test:TestAFindingOfAnIntervalThatFailsIsNotLost
+  Scenario: A finding outlives the failure of its interval
+    Given a deleted stream found in an interval whose attestation or log fails
+    When the witness goes on
+    Then the finding is sent once and is in the log once
+
+  # @test:TestEntriesWaitingForTheLogAreBounded
+  Scenario: Entries waiting for the log are bounded
+    Given a log that does not take an interval
+    When more entries than the bound wait
+    Then the newest up to the bound are kept
+
+  # @test:TestTheCheckpointFileOfAGoneStreamIsHeldToWhatWasRead
+  Scenario: A gone stream's checkpoint file is held to what was read
+    Given a deleted stream whose checkpoint file is rewritten, cut short, emptied or replaced by a directory
+    When the witness looks
+    Then it says so as it would for a stream that is there, once
+
+  # @test:TestARecordDirectoryThatIsGoneIsSaidOnce
+  Scenario: A record directory that is gone is said once
+    Given a witness that attested a record directory
+    When the directory is removed, replaced by a file or emptied
+    Then it is reported once until the records are read again, and the witness's log says it every interval
+
+  # @test:TestALargeStreamThatReturnsRewrittenIsReadFromTheStart
+  Scenario: A large stream that returns is read from its first byte
+    Given a stream past the full-read size that was deleted
+    When a rewritten file returns
+    Then the rewrite is reported at once
+
+  # @test:TestAGoneCheckpointFileStaysSaidThroughARebaselineAndARestart
+  Scenario: A gone checkpoint file stays said
+    Given a deleted checkpoint file already reported
+    When its stream is cut and the witness restarts
+    Then the file is not reported again
+
+  # @test:TestAnIntervalWhoseAlertWasRefusedAnswersAnError
+  Scenario: A refused alert is the interval's error
+    Given an alert stream that refuses a finding
+    When the witness looks
+    Then every interval it waits answers an error

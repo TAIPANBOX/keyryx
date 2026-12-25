@@ -7,7 +7,7 @@ writers who saw the record when it was written.**
 
 [![CI](https://github.com/TAIPANBOX/keyryx/actions/workflows/ci.yml/badge.svg)](https://github.com/TAIPANBOX/keyryx/actions/workflows/ci.yml)
 ![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)
-![tests](https://img.shields.io/badge/tests-306-brightgreen.svg)
+![tests](https://img.shields.io/badge/tests-361-brightgreen.svg)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Status](https://img.shields.io/badge/runtime%20dependencies-2-blue.svg)
 
@@ -194,7 +194,7 @@ To report a vulnerability, see [SECURITY.md](./SECURITY.md).
 | route | who | what |
 |---|---|---|
 | `GET /healthz` | anyone | liveness |
-| `GET /v1/state` | anyone | the role, the version, each key's active and next key id, `alarms`: every state on disk custody could not vouch for, and `unannounced`: admin changes the bus has not heard of yet |
+| `GET /v1/state` | anyone | the role, the version, each key's active and next key id, `alarms`: every state on disk custody could not vouch for and every revocation not yet on disk (`revocation_not_durable`), and `unannounced`: admin changes the bus has not heard of yet |
 | `GET /v1/keys` | anyone | the inventory: every key id, its algorithm, its state and its dates, revoked ones included; never a private member |
 | `GET /v1/jwks/{name}` | anyone | the key set a verifier caches: for a held key its active, next and retired keys; for a delegated name every key certified for it and not retired, up to its `not_after` plus the overlap; for `keyryx.delegation-root` both halves of the root; never a revoked key |
 | `GET /v1/statements/{kid}` | anyone | `{"statement", "revoked_at"}`: the statement that certified a delegated key, and when it was revoked (0 when it was not) |
@@ -396,6 +396,12 @@ Every `KEYRYX_WITNESS_INTERVAL` it reads, read-only:
   `witness_stream_rewritten`; a stream that holds fewer bytes than it saw is
   `witness_stream_truncated`; a new chain mid-stream is
   `witness_chain_restarted`, medium when a `resume` checkpoint explains it.
+  A stream or checkpoint file it read that is deleted, replaced by something
+  that is no regular file, or cannot be opened is `witness_stream_truncated`
+  with `bytes_now` 0, once until the file is back, and the file that returns is
+  held to what was read. The alert stream is written only as a regular file with
+  one link that the witness's own uid owns. An events directory that cannot be listed does the
+  same for every stream, and every interval logs the error.
 - **every checkpoint file** in `KEYRYX_WITNESS_CHECKPOINTS`, by SPEC 6.5.1's
   steps: each record its own RFC 8785 form, signed by a key whose statement
   custody serves (`KEYRYX_WITNESS_CUSTODY_URL`), valid at the record's time,
@@ -415,7 +421,7 @@ Every `KEYRYX_WITNESS_INTERVAL` it reads, read-only:
   open them. The data directory stays 0700, which the witness requires, so a
   reader that is another account must share the witness's group and be given
   the `attestations` directory itself, not the data directory. A sealed manifest
-  rewritten or gone is `witness_root_equivocated`; a record that grew past a
+  rewritten or gone is `witness_root_equivocated`, said once until the records read as expected again; a record that grew past a
   seal's worth with no new root for two seal intervals is `witness_root_missing`.
 
 Every finding is an agent-event in `KEYRYX_WITNESS_ALERTS` (by default
@@ -491,7 +497,7 @@ each what `GET /v1/statements/{kid}` answered.
 
 ## Testing
 
-288 tests. Tier T3: these are key and signature decisions where a wrong answer
+325 tests. Tier T3: these are key and signature decisions where a wrong answer
 is silent, so every new test is red first and the product code is
 mutation-tested. CI measures total statement coverage on every push (91.0% on
 main as of 2026-11-27, ratchet floor in `.coverage-floor` with a 90% target,
@@ -544,6 +550,18 @@ How this version works, and where each claim was run.
 - **A rewrite that also shortens a stream is reported as a truncation.** The
   witness knows the bytes are not the ones it saw; with fewer bytes than it
   read, it names the shrinking.
+- **An alert the bus refused waits in memory.** A finding is said once. If
+  `keyryx.ndjson` cannot be written it is retried each interval, and a witness
+  restarted before that succeeds does not send it again; it is in the witness's
+  own signed log either way.
+- **A revocation the disk refuses holds until a restart.** For a held key and
+  a delegated one, the key leaves use and the key sets at once, the ask answers
+  an error that says the revocation is not on disk, and `GET /v1/state` alarms
+  `revocation_not_durable` with the key id. A restart before the write lands
+  brings the key back. What to do: repair the disk without restarting custody,
+  run `keyryx admin revoke <kid>` again until it succeeds, and if custody did
+  restart first, revoke the key again. Every other change of a held key reaches
+  the disk before custody acts on it.
 - **The witness re-reads from byte zero.** Each interval hashes every stream
   under `KEYRYX_WITNESS_FULL_BYTES` from its start, so the cost of an interval
   grows with the size of those streams.

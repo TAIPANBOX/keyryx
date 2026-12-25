@@ -292,6 +292,36 @@ docs or commit messages, as tooling for acting against anyone else.
     `TestCheckpointsLeftBehindAreAnsweredInOnePass`,
     `TestALineCrossingTheBoundInAnyPieceIsHashedWhole`)*
 
+    **A file that is not there is a file truncated to nothing.** `@decided
+    2026-12-25`: the witness remembers the streams it read (its log), and a
+    stream or checkpoint file it read that is gone, no longer a regular file or
+    cannot be opened is `witness_stream_truncated` with `bytes_now` 0, the
+    registered type, once until the file is back; a file that never held a
+    byte raises nothing. What was read is kept, so the file that returns is
+    held to it. An events directory that cannot be listed does that for every
+    stream and every interval answers an error. A finding the alert stream
+    refuses is retried (at most `MaxUnsent`, in memory), and an alert stream
+    deleted or replaced under the witness is opened again, only as a regular
+    file with one link that the witness owns, never through a link. What an
+    interval found is sent and logged though the interval fails. A checkpoint
+    file looked at for a gone stream is held to its bytes as any other. *(tests:
+    `TestAnAlertStreamSwappedForALinkIsNotWrittenThrough`,
+    `TestAFindingOfAnIntervalThatFailsIsNotLost`,
+    `TestEntriesWaitingForTheLogAreBounded`,
+    `TestTheCheckpointFileOfAGoneStreamIsHeldToWhatWasRead`,
+    `TestADeletedStreamIsReportedTruncatedToNothingOnce`,
+    `TestAStreamDeletedWhileTheWitnessWasDownIsReported`,
+    `TestADeletedCheckpointFileIsReportedOnce`,
+    `TestAStreamThatComesBackIsHeldToWhatWasSeen`,
+    `TestAStreamNeverSeenOrNeverWrittenIsNotReportedGone`,
+    `TestAStreamReplacedByWhatIsNoFileIsReported`,
+    `TestAStreamOrCheckpointFileThatCannotBeReadIsReported`,
+    `TestAnEventsDirectoryGoneOrUnreadableIsNotSilent`,
+    `TestAFindingReachesTheBusThoughTheAlertStreamWasDeleted`,
+    `TestFindingsWaitingForTheAlertStreamAreBounded`,
+    `TestACheckpointAcceptedInARebaselineReadSurvivesARestart`; mutants:
+    `scripts/durability-mutants.sh`)*
+
 32. **A checkpoint is checked by SPEC 6.5.1 format v1, step by step.** Its
     own RFC 8785 form and nothing else; its signature under a key a statement
     both halves of the delegation root signed, valid at the record's `at` and
@@ -394,7 +424,10 @@ docs or commit messages, as tooling for acting against anyone else.
     witness key's ES384 half over `witness_statement`; a manifest the witness
     saw that is rewritten or gone is `witness_root_equivocated`, and a record
     grown past a seal's worth with no new root for two seal intervals is
-    `witness_root_missing`, once. *(tests: `TestAManifestDecodesAsTrailryxEncodesIt`,
+    `witness_root_missing`, once. A record directory that is gone, does not
+    read or no longer holds what was seen is said once per tenant until it
+    reads as expected again, and the witness's log says it every interval.
+    *(tests: `TestARecordDirectoryThatIsGoneIsSaidOnce`, `TestAManifestDecodesAsTrailryxEncodesIt`,
     `TestHostileManifestsNeverDecodeAndNeverPanic`, `TestTheStoreRootIsTrailryxVerifysConstruction`,
     `TestAStoreDirectoryIsReadAsTrailryxNodeReadsIt`, `TestTheWitnessStatementIsTrailryxSignsBytes`,
     `TestAStoreRootIsAttestedAndAnEquivocationIsCaught`, `TestAMissingRootIsReported`)*
@@ -584,6 +617,45 @@ docs or commit messages, as tooling for acting against anyone else.
     `TestTheStatementsDirectoryIsCustodysOwnAndApart`, in `internal/config`;
     `TestTheBuiltCustodyPublishesItsStatementsForAReaderOnTheMachine`)*
 
+45. **A key's record is on disk before memory says it, and a revocation is
+    closed when the write fails.** `@decided 2026-12-25`: every change of a
+    held key writes atomically (temporary file, file synced, renamed,
+    directory and its parent synced, every error returned) and only then
+    changes what custody holds, so an ask that failed is written by the next
+    one and never answered as done from memory. A promotion retires the old
+    key before it activates the new one, so a failure between them leaves no
+    active key and never two; a new key whose write failed after the rename is
+    removed, so no name gains a second next or active key. A revocation is the
+    one exception, for a held key and a delegated one alike: the key leaves use
+    and the key sets at once, whatever the disk answers, the bus hears of it,
+    the ask answers an error that says so until the record is durable, the
+    state route alarms `revocation_not_durable`, and the next use tries the
+    write again. A held key's revocation is written before any other key of its
+    name is made or switched, and asking again completes a missing replacement.
+    A statement's record is written when its directory, the one above and the
+    data directory are synced. What this does not stop: a restart before the
+    write lands brings the key back.
+    *(tests:
+    `TestARevocationWhoseWriteFailedIsWrittenByTheNextAsk`,
+    `TestARevocationWhoseReplacementFailedIsCompletedByTheNextAsk`,
+    `TestAPromotionThatFailsHalfWayNeverLeavesTwoActiveKeys`,
+    `TestARotationWhoseWriteFailedLeavesNoSecondNextKey`,
+    `TestAFirstKeyWhoseWriteFailedIsMadeByTheNextStart`,
+    `TestADirectoryThatCannotBeSyncedIsAFailedWrite`,
+    `TestAnUnwrittenRevocationIsWrittenBeforeAnotherKey`,
+    `TestAPromotionWritesAnUnwrittenRevocationFirst`,
+    `TestARevocationOfANextOrRetiredKeyThatDidNotWriteIsWrittenByTheNextAsk`,
+    `TestAnUnwrittenRevocationIsShownAndWrittenOnTheNextUse`,
+    `TestAFileThatCannotBeSyncedIsAFailedWrite`,
+    `TestADelegatedRevocationThatDidNotWriteHoldsAndIsWrittenByTheNextAsk`,
+    `TestAnUnwrittenDelegatedRevocationIsShownAndWrittenOnUse`,
+    `TestAStatementDirectoryThatCannotBeSyncedIsAFailedWrite`,
+    `TestADelegatedRevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced`,
+    `TestARevocationNotYetOnDiskIsSaidInTheAnswerAndTheState`,
+    `TestARevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced`,
+    `TestARevocationCompletedByASecondAskAnnouncesTheReplacement`; mutants:
+    `scripts/durability-mutants.sh`)*
+
 ## What must never be added without a conversation
 
 - **A route on any request path**: anything a door, a policy decision point or
@@ -632,6 +704,7 @@ go build ./...
 ./scripts/private-keys-stay-in-the-store.sh
 ./scripts/compat-surface.sh
 ./scripts/svg-text-fit.sh
+./scripts/durability-mutants.sh
 ./scripts/gates-have-teeth.sh   # needs a clean tree; run it after committing
 ```
 

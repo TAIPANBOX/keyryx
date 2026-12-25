@@ -22,6 +22,17 @@ import (
 // the name by then. A file another plane made is not custody's, whatever its
 // name.
 func OpenBus(path string, uid int) (Emitter, error) {
+	w, _, err := OpenOwn(path, uid)
+	if err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// OpenOwn is OpenBus's open for any stream this service alone writes, the
+// witness's alerts too. It also answers what the file it checked is, so a
+// caller can see that the name still leads to it.
+func OpenOwn(path string, uid int) (*event.ChainedWriter, fs.FileInfo, error) {
 	// O_APPEND is on the description itself, so every write lands at the end
 	// whichever way the writer reaches it: on Linux the descriptor's path opens
 	// the file anew; elsewhere it may share this description.
@@ -34,22 +45,22 @@ func OpenBus(path string, uid int) (Emitter, error) {
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s does not open as custody's own file: %w", path, err)
+		return nil, nil, fmt.Errorf("%s does not open as custody's own file: %w", path, err)
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := ownStream(path, info, uid); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	beforeTheWriterOpens(path)
 	w, err := event.NewChainedWriter(fdPath(f))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return w, nil
+	return w, info, nil
 }
 
 // beforeTheWriterOpens runs between the checks and the writer's open. A test

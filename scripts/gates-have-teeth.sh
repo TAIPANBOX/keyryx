@@ -275,6 +275,19 @@ if [ "$cov_failures" -gt 0 ]; then
 fi
 # ---------------------------------------------------------------------------
 
+# --- durability-mutants ----------------------------------------------------
+# The script fails when a planted fault survives its test, and passes when the
+# test still catches it. One mutant, so a case takes seconds.
+fault "durability mutants: the named test stops asking for the finding" \
+  internal/witness/gone_test.go 't.Fatalf("a deleted stream: %+v", got)' 't.Logf("a deleted stream: %+v", got)' \
+  fail env MUTANTS=W1 ./scripts/durability-mutants.sh
+fault "durability mutants: a reworded failure message" \
+  internal/witness/gone_test.go '"a deleted stream: %+v"' '"a removed stream: %+v"' \
+  pass env MUTANTS=W1 ./scripts/durability-mutants.sh
+fault "durability mutants: a mutant whose text is gone" \
+  internal/witness/witness.go 'w.streamGone(t, name, st, cmp.Or(listErr, error(fs.ErrNotExist)))' 'w.streamGone(t, name, st, cmp.Or(listErr, fs.ErrNotExist))' \
+  fail env MUTANTS=W1 ./scripts/durability-mutants.sh
+
 # --- every gate in scripts/ has a case here --------------------------------
 uncovered=""
 for gate in scripts/*.sh; do

@@ -22,7 +22,10 @@
 //     checkpoint the producer signed that the rewrite contradicts. A stream
 //     larger than FullBytes is hashed from zero once every FullInterval and
 //     forward from where it stopped in between, and its log entry says which.
-//   - Nothing shrank.
+//   - Nothing shrank, and nothing is gone: a stream or checkpoint file it read
+//     that is not there, or cannot be read, holds nothing for it, which is
+//     witness_stream_truncated with bytes_now 0, said once until the file is
+//     back. What it saw is kept, so the file that returns is held to it.
 //   - The new lines chain: a line with no prev_hash after the first, or one
 //     whose prev_hash is not the chain hash of the line before, is a restart,
 //     medium when an accepted resume checkpoint at the line before explains it
@@ -42,6 +45,7 @@ package witness
 
 import (
 	"bufio"
+	"cmp"
 	"crypto/sha256"
 	"encoding"
 	"encoding/base64"
@@ -51,16 +55,20 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/TAIPANBOX/agent-stack-go/v2/event"
 
+	"github.com/TAIPANBOX/keyryx/internal/announce"
 	"github.com/TAIPANBOX/keyryx/internal/checkpoint"
 	"github.com/TAIPANBOX/keyryx/internal/policy"
 	"github.com/TAIPANBOX/keyryx/internal/statement"
@@ -81,6 +89,11 @@ const (
 	Subject = "agent://keyryx.internal/witness"
 	// MaxLine bounds one stream line the witness reads.
 	MaxLine = 4 << 20
+	// MaxUnsent bounds the findings kept for an alert stream that refused
+	// them; past it the oldest is dropped from the retry, never from the log.
+	MaxUnsent = 1024
+	// MaxPending bounds the entries kept for a log that did not take them.
+	MaxPending = 1 << 16
 )
 
 // Tenant is one trailryx data directory.
@@ -148,6 +161,15 @@ type Attestation struct {
 	Signature string `json:"signature"`
 }
 
+// The stream entry modes that say a file the witness read is not there, and
+// that a checkpoint file is back. They are values of the entry's mode, so a
+// release that does not know them reads the entry as the state it carries.
+const (
+	modeGone     = "gone"
+	modeCkptGone = "checkpoint-gone"
+	modeCkptBack = "checkpoint-back"
+)
+
 type kept struct {
 	count, end   int64
 	prefix, kind string
@@ -163,6 +185,8 @@ type streamState struct {
 	ckptPrefix   string
 	ckptLast     string
 	ckptHash     hash.Hash
+	// gone and ckptGone: the file is not there, and that has been said.
+	gone, ckptGone bool
 }
 
 type rootState struct {
@@ -186,6 +210,12 @@ type Witness struct {
 	missing     map[string]bool
 	pin         []string
 	rootSaid    string
+	// recordsSaid is, per tenant, what was last said about a record directory
+	// that does not read as it did: said once, forgotten when it does again.
+	recordsSaid map[string]string
+	unsent      []Finding
+	// carried are the entries of an interval the log did not take.
+	carried []wlog.Entry
 }
 
 // New rebuilds the witness's state from its log.
@@ -204,7 +234,7 @@ func New(cfg Config, log *wlog.Log, signer statement.Signer, keys Keys, alerts A
 	}
 	w := &Witness{cfg: cfg, log: log, signer: signer, keys: keys, alerts: alerts, now: now,
 		streams: map[string]*streamState{}, roots: map[string]*rootState{}, lastRootAt: map[string]time.Time{},
-		linesAtRoot: map[string]int64{}, missing: map[string]bool{}}
+		linesAtRoot: map[string]int64{}, missing: map[string]bool{}, recordsSaid: map[string]string{}}
 	// The log is read one entry at a time: what the rebuild holds is the
 	// state, never the log.
 	err := log.Each(func(e wlog.Entry) error {
@@ -212,15 +242,22 @@ func New(cfg Config, log *wlog.Log, signer statement.Signer, keys Keys, alerts A
 		case "stream":
 			st := w.streams[e.Stream]
 			if st == nil || e.Mode == "rebaseline" {
-				var old []kept
-				if st != nil && e.Mode != "rebaseline" {
-					old = st.kept
-				}
-				st = &streamState{kept: old}
+				ckptGone := st != nil && st.ckptGone
+				st = &streamState{ckptGone: ckptGone}
 				w.streams[e.Stream] = st
 			}
 			st.lines, st.bytes, st.prefix, st.head = e.Lines, e.Bytes, e.Prefix, e.Head
 			st.ckptBytes, st.ckptPrefix, st.ckptLast = e.CkptBytes, e.CkptPrefix, e.CkptLast
+			switch e.Mode {
+			case modeGone:
+				st.gone = true
+			case modeCkptGone:
+				st.ckptGone = true
+			case modeCkptBack:
+				st.ckptGone = false
+			default:
+				st.gone = false
+			}
 			// The running hash is not in the log, so the first read after a
 			// restart is a full one.
 			st.h, st.ckptHash = nil, nil
@@ -292,48 +329,215 @@ func (t *tick) find(typ string, explained bool, data map[string]any) {
 // Tick observes once, writes every finding to the alerter and the log, and
 // signs a tree head.
 func (w *Witness) Tick() ([]Finding, error) {
-	t := &tick{now: w.now()}
-	entries, err := os.ReadDir(w.cfg.Events)
-	if err != nil {
-		return nil, fmt.Errorf("witness: reading %s: %w", w.cfg.Events, err)
+	t := &tick{now: w.now(), entries: w.carried}
+	w.carried = nil
+	entries, listErr := os.ReadDir(w.cfg.Events)
+	if listErr != nil {
+		listErr = fmt.Errorf("witness: reading %s: %w", w.cfg.Events, listErr)
+		if len(w.streams) == 0 {
+			return nil, listErr
+		}
+		// A directory that is gone or not to be listed holds nothing the
+		// witness can read: every stream it saw is said below, and the
+		// interval still answers the error.
+		entries = nil
 	}
 	var names []string
+	listed := map[string]bool{}
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".ndjson") && e.Type().IsRegular() {
 			names = append(names, e.Name())
+			listed[e.Name()] = true
 		}
 	}
 	sort.Strings(names)
 	w.checkRoot(t)
+	// From here an error is carried to the end: what was already found is
+	// said once, so it is sent and logged whatever else fails.
+	failed := listErr
 	for _, name := range names {
-		if err := w.stream(t, name); err != nil {
-			return nil, err
+		failed = errors.Join(failed, w.stream(t, name))
+	}
+	// What was read before and is not in the directory now.
+	var unlisted []string
+	for name := range w.streams {
+		if !listed[name] {
+			unlisted = append(unlisted, name)
 		}
+	}
+	sort.Strings(unlisted)
+	for _, name := range unlisted {
+		st := w.streams[name]
+		w.streamGone(t, name, st, cmp.Or(listErr, error(fs.ErrNotExist)))
+		w.checkpointStillThere(t, name, st)
 	}
 	var total int64
 	for _, st := range w.streams {
 		total += st.lines
 	}
 	for _, tn := range w.cfg.Records {
-		if err := w.root(t, tn, total); err != nil {
-			return nil, err
-		}
+		failed = errors.Join(failed, w.root(t, tn, total))
 	}
-	var alertErr error
-	for _, f := range t.findings {
-		alertErr = errors.Join(alertErr, w.alerts.Alert(f))
-	}
+	alertErr := errors.Join(failed, w.alert(t.findings))
 	if len(t.entries) == 0 && w.log.Size() == 0 {
 		// Nothing has been seen yet, so there is nothing to sign.
 		return t.findings, alertErr
 	}
 	if err := w.log.Append(t.entries...); err != nil {
-		return nil, fmt.Errorf("witness: the log does not take this interval: %w", err)
+		w.carried = t.entries
+		if n := len(w.carried); n > MaxPending {
+			w.carried = w.carried[n-MaxPending:]
+		}
+		return t.findings, errors.Join(alertErr, fmt.Errorf("witness: the log does not take this interval: %w", err))
 	}
 	if _, err := w.log.Sign(w.signer); err != nil {
-		return nil, fmt.Errorf("witness: signing the tree head: %w", err)
+		return t.findings, errors.Join(alertErr, fmt.Errorf("witness: signing the tree head: %w", err))
 	}
 	return t.findings, alertErr
+}
+
+// alert writes what an earlier interval could not, then this one's findings.
+// What is refused waits for the next interval: a finding is said once, and the
+// alert stream may be the file that is gone.
+func (w *Witness) alert(found []Finding) error {
+	queue := append(w.unsent, found...)
+	w.unsent = nil
+	var errs error
+	for _, f := range queue {
+		if err := w.alerts.Alert(f); err != nil {
+			errs = errors.Join(errs, err)
+			w.unsent = append(w.unsent, f)
+		}
+	}
+	if n := len(w.unsent); n > MaxUnsent {
+		w.unsent = w.unsent[n-MaxUnsent:]
+	}
+	return errs
+}
+
+func goneReason(what string, err error) string {
+	if errors.Is(err, fs.ErrNotExist) {
+		return what + " is gone"
+	}
+	return what + " cannot be read"
+}
+
+func (t *tick) state(name string, st *streamState, mode string) wlog.Entry {
+	return wlog.Entry{Kind: "stream", SeenAt: t.now.Unix(), Stream: name, Lines: st.lines, Bytes: st.bytes,
+		Prefix: st.prefix, Head: st.head, Mode: mode, CkptBytes: st.ckptBytes, CkptPrefix: st.ckptPrefix, CkptLast: st.ckptLast}
+}
+
+// streamGone says, once, that a stream the witness read holds nothing for it
+// now. A stream that never held a byte loses none.
+func (w *Witness) streamGone(t *tick, name string, st *streamState, err error) {
+	if st.gone || st.bytes == 0 {
+		return
+	}
+	// The next read of it, if it returns, is from byte zero.
+	st.gone, st.h, st.ckptHash = true, nil, nil
+	t.find(StreamTruncated, false, map[string]any{"stream": name, "lines_seen": st.lines, "bytes_seen": st.bytes, "bytes_now": int64(0),
+		"reason": goneReason("the stream file", err)})
+	t.entries = append(t.entries, t.state(name, st, modeGone))
+}
+
+func (w *Witness) checkpointPath(name string) string {
+	return filepath.Join(w.cfg.Checkpoints, name+".ckpt.ndjson")
+}
+
+// checkpointGone is streamGone for a stream's checkpoint file.
+func (w *Witness) checkpointGone(t *tick, name string, st *streamState, err error) {
+	if st.ckptGone || st.ckptBytes == 0 {
+		return
+	}
+	st.ckptGone, st.ckptHash = true, nil
+	t.find(StreamTruncated, false, map[string]any{"stream": name, "file": name + ".ckpt.ndjson", "bytes_seen": st.ckptBytes, "bytes_now": int64(0),
+		"reason": goneReason("the checkpoint file", err)})
+	t.entries = append(t.entries, t.state(name, st, modeCkptGone))
+}
+
+// checkpointBack keeps that a checkpoint file said to be gone is read again.
+func (w *Witness) checkpointBack(t *tick, name string, st *streamState) {
+	if st.ckptGone {
+		st.ckptGone = false
+		t.entries = append(t.entries, t.state(name, st, modeCkptBack))
+	}
+}
+
+// openCheckpoints opens a stream's checkpoint file, a regular file or
+// nothing: opening a pipe put at the name does not wait for a writer.
+func (w *Witness) openCheckpoints(name string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(w.checkpointPath(name), os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 -- a checkpoint file in the directory the operator named
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("not a regular file")
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+// resetCheckpoints says why what was read of a checkpoint file no longer
+// holds, and starts again from the file as it now stands, so one rewrite is
+// one finding rather than one every interval.
+func (w *Witness) resetCheckpoints(t *tick, name string, st *streamState, f *os.File, why string) {
+	t.find(CheckpointInvalid, false, map[string]any{"stream": name, "count": int64(0), "reason": why})
+	h := sha256.New()
+	_, _ = f.Seek(0, io.SeekStart)
+	r := bufio.NewReaderSize(f, 64<<10)
+	st.ckptBytes, st.ckptLast = 0, ""
+	for {
+		line, size, err := nextLine(r, h, checkpoint.MaxRecord)
+		if err != nil {
+			break
+		}
+		st.ckptBytes += size
+		st.ckptLast = oversized
+		if line != nil {
+			h.Write(line)
+			st.ckptLast = checkpoint.HashOf(line[:len(line)-1])
+		}
+	}
+	st.ckptHash, st.ckptPrefix = h, checkpoint.SumOf(h)
+}
+
+const (
+	ckptShrank    = "the checkpoint file shrank"
+	ckptRewritten = "the checkpoint file was rewritten"
+)
+
+// checkpointStillThere holds the checkpoint file of a stream that was not read
+// this interval to the bytes already read of it.
+func (w *Witness) checkpointStillThere(t *tick, name string, st *streamState) {
+	if w.cfg.Checkpoints == "" {
+		return
+	}
+	f, info, err := w.openCheckpoints(name)
+	if err != nil {
+		w.checkpointGone(t, name, st, err)
+		return
+	}
+	defer f.Close()
+	why := ""
+	if info.Size() < st.ckptBytes {
+		why = ckptShrank
+	} else if st.ckptBytes > 0 {
+		h := sha256.New()
+		if _, err := io.CopyN(h, f, st.ckptBytes); err != nil || checkpoint.SumOf(h) != st.ckptPrefix {
+			why = ckptRewritten
+		}
+	}
+	if why == "" {
+		w.checkpointBack(t, name, st)
+		return
+	}
+	st.ckptGone = false
+	w.resetCheckpoints(t, name, st, f, why)
+	t.entries = append(t.entries, t.state(name, st, modeCkptBack))
 }
 
 // checkRoot keeps the delegation root pinned: an operator's pin replaces the
@@ -442,12 +646,12 @@ func (w *Witness) pending(name string, st *streamState) pending {
 	if w.cfg.Checkpoints == "" {
 		return out
 	}
-	f, err := os.Open(filepath.Join(w.cfg.Checkpoints, name+".ckpt.ndjson")) // #nosec G304 -- a checkpoint file in the directory the operator named
+	f, info, err := w.openCheckpoints(name)
 	if err != nil {
 		return out
 	}
 	defer f.Close()
-	if info, err := f.Stat(); err != nil || info.Size() < st.ckptBytes {
+	if info.Size() < st.ckptBytes {
 		return out // shrunk: checkpoints() starts it over and reads no record
 	}
 	if _, err := f.Seek(st.ckptBytes, io.SeekStart); err != nil {
@@ -609,7 +813,7 @@ func copyChecking(h hash.Hash, f io.Reader, n int64, ks []kept) (*kept, error) {
 // describe it; how far the checkpoint file was read is kept, so one rewrite is
 // one finding and not one for every record ever accepted.
 func rebaselined(st *streamState) streamState {
-	return streamState{ckptBytes: st.ckptBytes, ckptPrefix: st.ckptPrefix, ckptLast: st.ckptLast, ckptHash: st.ckptHash}
+	return streamState{ckptBytes: st.ckptBytes, ckptPrefix: st.ckptPrefix, ckptLast: st.ckptLast, ckptHash: st.ckptHash, ckptGone: st.ckptGone}
 }
 
 func (w *Witness) stream(t *tick, name string) error {
@@ -621,13 +825,17 @@ func (w *Witness) stream(t *tick, name string) error {
 	}
 	f, err := os.Open(path) // #nosec G304 -- a stream in the events directory the operator named
 	if err != nil {
-		return nil // removed between the listing and the read; the next interval says so
+		w.streamGone(t, name, st, err)
+		w.checkpointStillThere(t, name, st)
+		return nil
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
+		w.streamGone(t, name, st, err)
 		return nil
 	}
+	st.gone = false
 	mode := "forward"
 	if info.Size() < st.bytes {
 		t.find(StreamTruncated, false, map[string]any{"stream": name, "lines_seen": st.lines, "bytes_seen": st.bytes, "bytes_now": info.Size()})
@@ -737,6 +945,9 @@ func (w *Witness) stream(t *tick, name string) error {
 	}
 	st.prefix, st.h = checkpoint.SumOf(h), h
 	ckptChanged := false
+	// A stream read anew says so ahead of the checkpoints this read accepts:
+	// a restart drops what is kept at that entry, and they are kept after it.
+	anew := len(t.entries)
 	if w.cfg.Checkpoints != "" {
 		ckptChanged = w.checkpoints(t, name, st, lineView{st: st, window: window, path: path}, full, max(pend.records, 1))
 	}
@@ -765,9 +976,11 @@ func (w *Witness) stream(t *tick, name string) error {
 		t.find(ChainRestarted, explained, map[string]any{"stream": name, "line": firstCollapsed, "explained": explained,
 			"more_restarts": collapsed, "unexplained_restarts": collapsedUnexplained})
 	}
-	if st.bytes != before || mode != "forward" || ckptChanged {
-		t.entries = append(t.entries, wlog.Entry{Kind: "stream", SeenAt: t.now.Unix(), Stream: name, Lines: st.lines, Bytes: st.bytes,
-			Prefix: st.prefix, Head: st.head, Mode: mode, CkptBytes: st.ckptBytes, CkptPrefix: st.ckptPrefix, CkptLast: st.ckptLast})
+	switch {
+	case mode == "rebaseline":
+		t.entries = slices.Insert(t.entries, anew, t.state(name, st, mode))
+	case st.bytes != before || mode != "forward" || ckptChanged:
+		t.entries = append(t.entries, t.state(name, st, mode))
 	}
 	return nil
 }
@@ -775,49 +988,27 @@ func (w *Witness) stream(t *tick, name string) error {
 // checkpoints reads the stream's checkpoint file from where it stopped, and
 // reports whether it moved.
 func (w *Witness) checkpoints(t *tick, name string, st *streamState, view lineView, full bool, budget int) bool {
-	path := filepath.Join(w.cfg.Checkpoints, name+".ckpt.ndjson")
-	f, err := os.Open(path) // #nosec G304 -- a checkpoint file in the directory the operator named
+	f, info, err := w.openCheckpoints(name)
 	if err != nil {
+		w.checkpointGone(t, name, st, err)
 		return false
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
+	w.checkpointBack(t, name, st)
 	if t.wait {
 		return false
 	}
 	resetToEnd := func(why string) bool {
-		t.find(CheckpointInvalid, false, map[string]any{"stream": name, "count": int64(0), "reason": why})
-		// Start again from the file as it now stands, so one rewrite is one
-		// finding rather than one every interval.
-		h := sha256.New()
-		_, _ = f.Seek(0, io.SeekStart)
-		r := bufio.NewReaderSize(f, 64<<10)
-		st.ckptBytes, st.ckptLast = 0, ""
-		for {
-			line, size, err := nextLine(r, h, checkpoint.MaxRecord)
-			if err != nil {
-				break
-			}
-			st.ckptBytes += size
-			st.ckptLast = oversized
-			if line != nil {
-				h.Write(line)
-				st.ckptLast = checkpoint.HashOf(line[:len(line)-1])
-			}
-		}
-		st.ckptHash, st.ckptPrefix = h, checkpoint.SumOf(h)
+		w.resetCheckpoints(t, name, st, f, why)
 		return true
 	}
 	if info.Size() < st.ckptBytes {
-		return resetToEnd("the checkpoint file shrank")
+		return resetToEnd(ckptShrank)
 	}
 	if full || st.ckptHash == nil {
 		h := sha256.New()
 		if _, err := io.CopyN(h, f, st.ckptBytes); err != nil || (st.ckptBytes > 0 && checkpoint.SumOf(h) != st.ckptPrefix) {
-			return resetToEnd("the checkpoint file was rewritten")
+			return resetToEnd(ckptRewritten)
 		}
 		st.ckptHash = h
 	} else if _, err := f.Seek(st.ckptBytes, io.SeekStart); err != nil {
@@ -899,10 +1090,17 @@ records:
 func (w *Witness) root(t *tick, tn Tenant, total int64) error {
 	store, err := trailryx.ReadStore(tn.Dir)
 	if err != nil {
-		t.find(RootEquivocated, false, map[string]any{"tenant": tn.Name, "reason": "the record directory does not read as sealed segments"})
+		if w.recordsSaid[tn.Name] != "unreadable" {
+			w.recordsSaid[tn.Name] = "unreadable"
+			t.find(RootEquivocated, false, map[string]any{"tenant": tn.Name, "reason": "the record directory does not read as sealed segments"})
+		}
+		// The finding is said once; the log says it every interval.
+		log.Printf("keyryx witness: the records of %s do not read: %v", tn.Name, err)
 		return nil
 	}
 	rs := w.roots[tn.Name]
+	rootHex := hex.EncodeToString(store.Root[:])
+	differs := false
 	if rs != nil {
 		for _, seen := range rs.shards {
 			var cur *trailryx.Shard
@@ -917,14 +1115,22 @@ func (w *Witness) root(t *tick, tn Tenant, total int64) error {
 				ok = hex.EncodeToString(r[:]) == seen.Root
 			}
 			if !ok {
-				t.find(RootEquivocated, false, map[string]any{"tenant": tn.Name, "shard": int64(seen.Shard), "segments": int64(seen.Segments),
-					"root_seen": clip(rs.root), "root_now": clip(hex.EncodeToString(store.Root[:]))})
-				rs = nil
+				if w.recordsSaid[tn.Name] != rootHex {
+					t.find(RootEquivocated, false, map[string]any{"tenant": tn.Name, "shard": int64(seen.Shard), "segments": int64(seen.Segments),
+						"root_seen": clip(rs.root), "root_now": clip(rootHex)})
+				}
+				w.recordsSaid[tn.Name], rs, differs = rootHex, nil, true
 				break
 			}
 		}
 	}
-	rootHex := hex.EncodeToString(store.Root[:])
+	if !differs {
+		delete(w.recordsSaid, tn.Name)
+	} else if store.Segments == 0 {
+		// Nothing to take the place of what was seen: it is owed every
+		// interval until the records are back.
+		log.Printf("keyryx witness: the records of %s no longer hold what was seen", tn.Name)
+	}
 	if store.Segments > 0 && (rs == nil || rs.root != rootHex) {
 		if err := w.attest(tn, store, t.now); err != nil {
 			return err
@@ -1024,22 +1230,47 @@ func (w *Witness) attest(tn Tenant, store trailryx.Store, now time.Time) error {
 
 // EventAlerter writes findings as agent-events into keyryx.ndjson.
 type EventAlerter struct {
-	w   *event.ChainedWriter
-	now func() time.Time
+	path string
+	w    *event.ChainedWriter
+	// file is the file w writes, to see that the path still names it.
+	file os.FileInfo
+	now  func() time.Time
 }
 
 // NewEventAlerter opens the alert stream.
 func NewEventAlerter(path string, now func() time.Time) (*EventAlerter, error) {
-	w, err := event.NewChainedWriter(path)
-	if err != nil {
+	e := &EventAlerter{path: path, now: now}
+	if err := e.open(); err != nil {
 		return nil, err
 	}
-	return &EventAlerter{w: w, now: now}, nil
+	return e, nil
+}
+
+func (e *EventAlerter) open() error {
+	// The alert stream may lie in a directory other planes write, so it is
+	// opened as custody opens its own: never through a link, and only a
+	// regular file of one name that is this process's.
+	w, info, err := announce.OpenOwn(e.path, os.Geteuid())
+	if err != nil {
+		return err
+	}
+	if e.w != nil {
+		_ = e.w.Close()
+	}
+	e.w, e.file = w, info
+	return nil
 }
 
 // Alert writes one finding as a v1.0 event from keyryx under the witness's
 // own subject.
 func (e *EventAlerter) Alert(f Finding) error {
+	// A writer holds its file open: one deleted or replaced under it would
+	// take every later finding where nobody reads.
+	if now, err := os.Lstat(e.path); err != nil || !os.SameFile(now, e.file) {
+		if err := e.open(); err != nil {
+			return err
+		}
+	}
 	return e.w.Write(event.Event{Schema: event.SchemaV10, TS: e.now().UTC().Format("2006-01-02T15:04:05.000Z"), Source: "keyryx",
 		Type: f.Type, AgentID: Subject, Severity: f.Severity, Data: f.Data})
 }

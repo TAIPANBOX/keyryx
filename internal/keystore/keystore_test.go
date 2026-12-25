@@ -281,7 +281,7 @@ func TestATamperedRecordRefusesToOpen(t *testing.T) {
 	for _, h := range s.keys["approval"] {
 		if h.rec.Kid == next.Kid {
 			h.rec.State = Active
-			if err := s.persist(h); err != nil {
+			if err := s.save(h, h.rec); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -324,7 +324,7 @@ func TestARecordWhoseKidIsNotItsThumbprintRefusesTheStart(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.rec.Kid = forge(published)
-		err = s.persist(h)
+		err = s.save(h, h.rec)
 		s.mu.Unlock()
 		if err != nil {
 			t.Fatal(err)
