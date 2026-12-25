@@ -62,10 +62,12 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/TAIPANBOX/agent-stack-go/v2/event"
 
+	"github.com/TAIPANBOX/keyryx/internal/announce"
 	"github.com/TAIPANBOX/keyryx/internal/checkpoint"
 	"github.com/TAIPANBOX/keyryx/internal/policy"
 	"github.com/TAIPANBOX/keyryx/internal/statement"
@@ -89,6 +91,8 @@ const (
 	// MaxUnsent bounds the findings kept for an alert stream that refused
 	// them; past it the oldest is dropped from the retry, never from the log.
 	MaxUnsent = 1024
+	// MaxPending bounds the entries kept for a log that did not take them.
+	MaxPending = 1 << 16
 )
 
 // Tenant is one trailryx data directory.
@@ -206,6 +210,8 @@ type Witness struct {
 	pin         []string
 	rootSaid    string
 	unsent      []Finding
+	// carried are the entries of an interval the log did not take.
+	carried []wlog.Entry
 }
 
 // New rebuilds the witness's state from its log.
@@ -319,7 +325,8 @@ func (t *tick) find(typ string, explained bool, data map[string]any) {
 // Tick observes once, writes every finding to the alerter and the log, and
 // signs a tree head.
 func (w *Witness) Tick() ([]Finding, error) {
-	t := &tick{now: w.now()}
+	t := &tick{now: w.now(), entries: w.carried}
+	w.carried = nil
 	entries, listErr := os.ReadDir(w.cfg.Events)
 	if listErr != nil {
 		listErr = fmt.Errorf("witness: reading %s: %w", w.cfg.Events, listErr)
@@ -341,10 +348,11 @@ func (w *Witness) Tick() ([]Finding, error) {
 	}
 	sort.Strings(names)
 	w.checkRoot(t)
+	// From here an error is carried to the end: what was already found is
+	// said once, so it is sent and logged whatever else fails.
+	failed := listErr
 	for _, name := range names {
-		if err := w.stream(t, name); err != nil {
-			return nil, err
-		}
+		failed = errors.Join(failed, w.stream(t, name))
 	}
 	// What was read before and is not in the directory now.
 	var unlisted []string
@@ -364,20 +372,22 @@ func (w *Witness) Tick() ([]Finding, error) {
 		total += st.lines
 	}
 	for _, tn := range w.cfg.Records {
-		if err := w.root(t, tn, total); err != nil {
-			return nil, err
-		}
+		failed = errors.Join(failed, w.root(t, tn, total))
 	}
-	alertErr := errors.Join(listErr, w.alert(t.findings))
+	alertErr := errors.Join(failed, w.alert(t.findings))
 	if len(t.entries) == 0 && w.log.Size() == 0 {
 		// Nothing has been seen yet, so there is nothing to sign.
 		return t.findings, alertErr
 	}
 	if err := w.log.Append(t.entries...); err != nil {
-		return nil, fmt.Errorf("witness: the log does not take this interval: %w", err)
+		w.carried = t.entries
+		if n := len(w.carried); n > MaxPending {
+			w.carried = w.carried[n-MaxPending:]
+		}
+		return t.findings, errors.Join(alertErr, fmt.Errorf("witness: the log does not take this interval: %w", err))
 	}
 	if _, err := w.log.Sign(w.signer); err != nil {
-		return nil, fmt.Errorf("witness: signing the tree head: %w", err)
+		return t.findings, errors.Join(alertErr, fmt.Errorf("witness: signing the tree head: %w", err))
 	}
 	return t.findings, alertErr
 }
@@ -449,19 +459,81 @@ func (w *Witness) checkpointBack(t *tick, name string, st *streamState) {
 	}
 }
 
-// checkpointStillThere looks at the checkpoint file of a stream that was not
-// read this interval.
+// openCheckpoints opens a stream's checkpoint file, a regular file or
+// nothing: opening a pipe put at the name does not wait for a writer.
+func (w *Witness) openCheckpoints(name string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(w.checkpointPath(name), os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 -- a checkpoint file in the directory the operator named
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("not a regular file")
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+// resetCheckpoints says why what was read of a checkpoint file no longer
+// holds, and starts again from the file as it now stands, so one rewrite is
+// one finding rather than one every interval.
+func (w *Witness) resetCheckpoints(t *tick, name string, st *streamState, f *os.File, why string) {
+	t.find(CheckpointInvalid, false, map[string]any{"stream": name, "count": int64(0), "reason": why})
+	h := sha256.New()
+	_, _ = f.Seek(0, io.SeekStart)
+	r := bufio.NewReaderSize(f, 64<<10)
+	st.ckptBytes, st.ckptLast = 0, ""
+	for {
+		line, size, err := nextLine(r, h, checkpoint.MaxRecord)
+		if err != nil {
+			break
+		}
+		st.ckptBytes += size
+		st.ckptLast = oversized
+		if line != nil {
+			h.Write(line)
+			st.ckptLast = checkpoint.HashOf(line[:len(line)-1])
+		}
+	}
+	st.ckptHash, st.ckptPrefix = h, checkpoint.SumOf(h)
+}
+
+const (
+	ckptShrank    = "the checkpoint file shrank"
+	ckptRewritten = "the checkpoint file was rewritten"
+)
+
+// checkpointStillThere holds the checkpoint file of a stream that was not read
+// this interval to the bytes already read of it.
 func (w *Witness) checkpointStillThere(t *tick, name string, st *streamState) {
 	if w.cfg.Checkpoints == "" {
 		return
 	}
-	f, err := os.Open(w.checkpointPath(name)) // #nosec G304 -- a checkpoint file in the directory the operator named
+	f, info, err := w.openCheckpoints(name)
 	if err != nil {
 		w.checkpointGone(t, name, st, err)
 		return
 	}
-	_ = f.Close()
-	w.checkpointBack(t, name, st)
+	defer f.Close()
+	why := ""
+	if info.Size() < st.ckptBytes {
+		why = ckptShrank
+	} else if st.ckptBytes > 0 {
+		h := sha256.New()
+		if _, err := io.CopyN(h, f, st.ckptBytes); err != nil || checkpoint.SumOf(h) != st.ckptPrefix {
+			why = ckptRewritten
+		}
+	}
+	if why == "" {
+		w.checkpointBack(t, name, st)
+		return
+	}
+	st.ckptGone = false
+	w.resetCheckpoints(t, name, st, f, why)
+	t.entries = append(t.entries, t.state(name, st, modeCkptBack))
 }
 
 // checkRoot keeps the delegation root pinned: an operator's pin replaces the
@@ -570,12 +642,12 @@ func (w *Witness) pending(name string, st *streamState) pending {
 	if w.cfg.Checkpoints == "" {
 		return out
 	}
-	f, err := os.Open(w.checkpointPath(name)) // #nosec G304 -- a checkpoint file in the directory the operator named
+	f, info, err := w.openCheckpoints(name)
 	if err != nil {
 		return out
 	}
 	defer f.Close()
-	if info, err := f.Stat(); err != nil || info.Size() < st.ckptBytes {
+	if info.Size() < st.ckptBytes {
 		return out // shrunk: checkpoints() starts it over and reads no record
 	}
 	if _, err := f.Seek(st.ckptBytes, io.SeekStart); err != nil {
@@ -912,51 +984,27 @@ func (w *Witness) stream(t *tick, name string) error {
 // checkpoints reads the stream's checkpoint file from where it stopped, and
 // reports whether it moved.
 func (w *Witness) checkpoints(t *tick, name string, st *streamState, view lineView, full bool, budget int) bool {
-	f, err := os.Open(w.checkpointPath(name)) // #nosec G304 -- a checkpoint file in the directory the operator named
+	f, info, err := w.openCheckpoints(name)
 	if err != nil {
 		w.checkpointGone(t, name, st, err)
 		return false
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		w.checkpointGone(t, name, st, err)
-		return false
-	}
 	w.checkpointBack(t, name, st)
 	if t.wait {
 		return false
 	}
 	resetToEnd := func(why string) bool {
-		t.find(CheckpointInvalid, false, map[string]any{"stream": name, "count": int64(0), "reason": why})
-		// Start again from the file as it now stands, so one rewrite is one
-		// finding rather than one every interval.
-		h := sha256.New()
-		_, _ = f.Seek(0, io.SeekStart)
-		r := bufio.NewReaderSize(f, 64<<10)
-		st.ckptBytes, st.ckptLast = 0, ""
-		for {
-			line, size, err := nextLine(r, h, checkpoint.MaxRecord)
-			if err != nil {
-				break
-			}
-			st.ckptBytes += size
-			st.ckptLast = oversized
-			if line != nil {
-				h.Write(line)
-				st.ckptLast = checkpoint.HashOf(line[:len(line)-1])
-			}
-		}
-		st.ckptHash, st.ckptPrefix = h, checkpoint.SumOf(h)
+		w.resetCheckpoints(t, name, st, f, why)
 		return true
 	}
 	if info.Size() < st.ckptBytes {
-		return resetToEnd("the checkpoint file shrank")
+		return resetToEnd(ckptShrank)
 	}
 	if full || st.ckptHash == nil {
 		h := sha256.New()
 		if _, err := io.CopyN(h, f, st.ckptBytes); err != nil || (st.ckptBytes > 0 && checkpoint.SumOf(h) != st.ckptPrefix) {
-			return resetToEnd("the checkpoint file was rewritten")
+			return resetToEnd(ckptRewritten)
 		}
 		st.ckptHash = h
 	} else if _, err := f.Seek(st.ckptBytes, io.SeekStart); err != nil {
@@ -1180,13 +1228,11 @@ func NewEventAlerter(path string, now func() time.Time) (*EventAlerter, error) {
 }
 
 func (e *EventAlerter) open() error {
-	w, err := event.NewChainedWriter(e.path)
+	// The alert stream may lie in a directory other planes write, so it is
+	// opened as custody opens its own: never through a link, and only a
+	// regular file of one name that is this process's.
+	w, info, err := announce.OpenOwn(e.path, os.Geteuid())
 	if err != nil {
-		return err
-	}
-	info, err := os.Stat(e.path)
-	if err != nil {
-		_ = w.Close()
 		return err
 	}
 	if e.w != nil {
@@ -1201,7 +1247,7 @@ func (e *EventAlerter) open() error {
 func (e *EventAlerter) Alert(f Finding) error {
 	// A writer holds its file open: one deleted or replaced under it would
 	// take every later finding where nobody reads.
-	if now, err := os.Stat(e.path); err != nil || !os.SameFile(now, e.file) {
+	if now, err := os.Lstat(e.path); err != nil || !os.SameFile(now, e.file) {
 		if err := e.open(); err != nil {
 			return err
 		}

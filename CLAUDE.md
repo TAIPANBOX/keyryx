@@ -301,7 +301,14 @@ docs or commit messages, as tooling for acting against anyone else.
     held to it. An events directory that cannot be listed does that for every
     stream and every interval answers an error. A finding the alert stream
     refuses is retried (at most `MaxUnsent`, in memory), and an alert stream
-    deleted or replaced under the witness is opened again. *(tests:
+    deleted or replaced under the witness is opened again, only as a regular
+    file with one link that the witness owns, never through a link. What an
+    interval found is sent and logged though the interval fails. A checkpoint
+    file looked at for a gone stream is held to its bytes as any other. *(tests:
+    `TestAnAlertStreamSwappedForALinkIsNotWrittenThrough`,
+    `TestAFindingOfAnIntervalThatFailsIsNotLost`,
+    `TestEntriesWaitingForTheLogAreBounded`,
+    `TestTheCheckpointFileOfAGoneStreamIsHeldToWhatWasRead`,
     `TestADeletedStreamIsReportedTruncatedToNothingOnce`,
     `TestAStreamDeletedWhileTheWitnessWasDownIsReported`,
     `TestADeletedCheckpointFileIsReportedOnce`,
@@ -607,24 +614,30 @@ docs or commit messages, as tooling for acting against anyone else.
     `TestTheStatementsDirectoryIsCustodysOwnAndApart`, in `internal/config`;
     `TestTheBuiltCustodyPublishesItsStatementsForAReaderOnTheMachine`)*
 
-45. **A key's record is on disk before memory says it.** `@decided 2026-12-25`:
-    every change of a held key (revocation, the two writes of a promotion, a
-    new key) writes first, atomically (temporary file, file synced, renamed,
-    directory and its parent synced, every error returned), and only then
+45. **A key's record is on disk before memory says it, and a revocation is
+    closed when the write fails.** `@decided 2026-12-25`: every change of a
+    held key writes atomically (temporary file, file synced, renamed,
+    directory and its parent synced, every error returned) and only then
     changes what custody holds, so an ask that failed is written by the next
     one and never answered as done from memory. A promotion retires the old
     key before it activates the new one, so a failure between them leaves no
-    active key and never two; asking to revoke a revoked key again makes the
-    replacement it may still lack, and the bus hears of it. A new key whose
-    write failed after the rename is removed, so no name gains a second next
-    or active key. The other side of writing first: a revocation the disk
-    refuses leaves the key signing, and the answer says it failed. *(tests:
+    active key and never two; a new key whose write failed after the rename is
+    removed, so no name gains a second next or active key. A revocation is the
+    one exception: the key leaves use and the key sets at once, whatever the
+    disk answers, the bus hears of it, the ask answers an error until the
+    record is durable, and it is written before any other key of its name is
+    made or switched. Asking again completes a missing replacement. What this
+    does not stop: a restart before the write lands brings the key back.
+    *(tests:
     `TestARevocationWhoseWriteFailedIsWrittenByTheNextAsk`,
     `TestARevocationWhoseReplacementFailedIsCompletedByTheNextAsk`,
     `TestAPromotionThatFailsHalfWayNeverLeavesTwoActiveKeys`,
     `TestARotationWhoseWriteFailedLeavesNoSecondNextKey`,
     `TestAFirstKeyWhoseWriteFailedIsMadeByTheNextStart`,
     `TestADirectoryThatCannotBeSyncedIsAFailedWrite`,
+    `TestAnUnwrittenRevocationIsWrittenBeforeAnotherKey`,
+    `TestAPromotionWritesAnUnwrittenRevocationFirst`,
+    `TestARevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced`,
     `TestARevocationCompletedByASecondAskAnnouncesTheReplacement`; mutants:
     `scripts/durability-mutants.sh`)*
 

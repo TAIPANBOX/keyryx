@@ -2,6 +2,7 @@ package keystore
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -40,6 +41,42 @@ func failNth(t *testing.T, step string, nth int) (hit *bool) {
 
 func heal() { fault = func(string) error { return nil } }
 
+// broken fails step every time it is reached, until heal.
+func broken(t *testing.T, step string) {
+	t.Helper()
+	old := fault
+	fault = func(s string) error {
+		if s == step {
+			return errDisk
+		}
+		return nil
+	}
+	t.Cleanup(func() { fault = old })
+}
+
+// unused fails when kid signs, or is published, for name.
+func unused(t *testing.T, s *Store, name, kid string) {
+	t.Helper()
+	if sig, err := s.Sign(name, []byte("x")); err == nil && sig.Kid == kid {
+		t.Fatal("the revoked key signed")
+	}
+	if sig, err := s.SignInput(name, func(policy.Alg, string) ([]byte, error) { return []byte("x"), nil }); err == nil && sig.Kid == kid {
+		t.Fatal("the revoked key signed a statement")
+	}
+	if r, ok := s.Active(name); ok && r.Kid == kid {
+		t.Fatal("the revoked key is the active one")
+	}
+	recs, _ := s.Published(name)
+	for _, r := range recs {
+		if r.Kid == kid {
+			t.Fatal("the revoked key is in the key set")
+		}
+	}
+	if got := stateOf(s, kid); got != Revoked {
+		t.Fatalf("memory holds the revoked key as %s", got)
+	}
+}
+
 // atMostOne opens the directory again, as a restart does, and checks that no
 // name holds two active or two next keys.
 func atMostOne(t *testing.T, dir string, c *clock) *Store {
@@ -71,31 +108,95 @@ func stateOf(s *Store, kid string) State {
 	return ""
 }
 
+// A revocation is closed when its write fails: the key is out of use at once,
+// and no ask answers success until the record is on disk.
 func TestARevocationWhoseWriteFailedIsWrittenByTheNextAsk(t *testing.T) {
 	for _, step := range steps {
 		t.Run(step, func(t *testing.T) {
 			dir, c := dataDir(t), &clock{t0}
 			s := open(t, dir, rootA, declared, c)
 			kid := activeKid(t, s, "approval")
-			hit := failNth(t, step, 0)
-			if _, err := s.Revoke(kid); err == nil {
-				t.Fatal("a revocation that did not write answered success")
-			}
-			if !*hit {
-				t.Fatal("the step was never reached, so this measured nothing")
-			}
-			if got := stateOf(s, kid); got != Active {
-				t.Fatalf("memory holds the key %s though the write failed", got)
+			broken(t, step)
+			for ask := range 2 {
+				if _, err := s.Revoke(kid); err == nil {
+					t.Fatalf("ask %d: a revocation that did not write answered success", ask)
+				}
+				unused(t, s, "approval", kid)
 			}
 			heal()
 			if _, err := s.Revoke(kid); err != nil {
-				t.Fatalf("the second ask: %v", err)
+				t.Fatalf("with the disk working: %v", err)
+			}
+			unused(t, s, "approval", kid)
+			if _, err := s.Sign("approval", []byte("x")); err != nil {
+				t.Fatalf("nothing signs after the revocation was written: %v", err)
 			}
 			again := atMostOne(t, dir, c)
 			if got := stateOf(again, kid); got != Revoked {
 				t.Fatalf("after a restart the revoked key is %s", got)
 			}
 		})
+	}
+}
+
+// A next key whose revocation did not write is still Next on disk: a rotation
+// writes the revocation before it makes another, or two would be.
+func TestAnUnwrittenRevocationIsWrittenBeforeAnotherKey(t *testing.T) {
+	for _, step := range steps {
+		dir, c := dataDir(t), &clock{t0}
+		s := open(t, dir, rootA, declared, c)
+		next, err := s.Rotate("approval", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		broken(t, step)
+		if _, err := s.Revoke(next.Kid); err == nil {
+			t.Fatalf("%s: answered success", step)
+		}
+		if _, err := s.Rotate("approval", time.Hour); err == nil {
+			t.Fatalf("%s: a key was made beside an unwritten revocation on a broken disk", step)
+		}
+		atMostOne(t, dir, c)
+		heal()
+		if _, err := s.Rotate("approval", time.Hour); err != nil {
+			t.Fatalf("%s: rotating with the disk working: %v", step, err)
+		}
+		if got := stateOf(atMostOne(t, dir, c), next.Kid); got != Revoked {
+			t.Fatalf("%s: after a restart the revoked next key is %s", step, got)
+		}
+	}
+}
+
+// The same for the active key and a next one whose time comes: the switch
+// writes the revocation first.
+func TestAPromotionWritesAnUnwrittenRevocationFirst(t *testing.T) {
+	for _, step := range steps {
+		dir, c := dataDir(t), &clock{t0}
+		s := open(t, dir, rootA, declared, c)
+		kid := activeKid(t, s, "approval")
+		next, err := s.Rotate("approval", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		broken(t, step)
+		if _, err := s.Revoke(kid); err == nil {
+			t.Fatalf("%s: answered success", step)
+		}
+		c.now = t0.Add(time.Hour)
+		unused(t, s, "approval", kid)
+		// A restart now, over a copy of what is on disk.
+		disk := dataDir(t)
+		if err := os.CopyFS(disk, os.DirFS(dir)); err != nil {
+			t.Fatal(err)
+		}
+		heal()
+		atMostOne(t, disk, c)
+		if sig, err := s.Sign("approval", []byte("x")); err != nil || sig.Kid != next.Kid {
+			t.Fatalf("%s: signs %s, %v", step, sig.Kid, err)
+		}
+		if got := stateOf(atMostOne(t, dir, c), kid); got != Revoked {
+			t.Fatalf("%s: after a restart the revoked key is %s", step, got)
+		}
 	}
 }
 
@@ -252,9 +353,7 @@ func TestADirectoryThatCannotBeSyncedIsAFailedWrite(t *testing.T) {
 		if _, err := s.Revoke(kid); !errors.Is(err, errDisk) {
 			t.Fatalf("a sync of %s that failed answered %v", failing, err)
 		}
-		if got := stateOf(s, kid); got != Active {
-			t.Fatalf("memory holds the key %s though the write is not durable", got)
-		}
+		unused(t, s, "approval", kid)
 	}
 	syncDir = old
 	if _, err := s.Revoke(kid); err != nil {

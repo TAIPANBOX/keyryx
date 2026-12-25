@@ -557,3 +557,27 @@ Feature: An independent witness of the record
     Given a stream cut short with a new checkpoint over what is left
     When the witness reads it and starts again
     Then the checkpoint is still kept
+
+  # @test:TestAnAlertStreamSwappedForALinkIsNotWrittenThrough
+  Scenario: A link at the alert stream's name is never written through
+    Given a symbolic or hard link to another file at the alert stream's name
+    When the witness starts, or writes a finding
+    Then it answers an error and the other file is untouched
+
+  # @test:TestAFindingOfAnIntervalThatFailsIsNotLost
+  Scenario: A finding outlives the failure of its interval
+    Given a deleted stream found in an interval whose attestation or log fails
+    When the witness goes on
+    Then the finding is sent once and is in the log once
+
+  # @test:TestEntriesWaitingForTheLogAreBounded
+  Scenario: Entries waiting for the log are bounded
+    Given a log that does not take an interval
+    When more entries than the bound wait
+    Then the newest up to the bound are kept
+
+  # @test:TestTheCheckpointFileOfAGoneStreamIsHeldToWhatWasRead
+  Scenario: A gone stream's checkpoint file is held to what was read
+    Given a deleted stream whose checkpoint file is rewritten, cut short, emptied or replaced by a directory
+    When the witness looks
+    Then it says so as it would for a stream that is there, once

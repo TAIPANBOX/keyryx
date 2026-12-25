@@ -100,3 +100,21 @@ Feature: The state of a key on disk is custody's own word
     Given a revocation whose replacement did not write
     When it is asked again
     Then the revocation and the new active key are announced once each
+
+  # @test:TestAnUnwrittenRevocationIsWrittenBeforeAnotherKey
+  Scenario: An unwritten revocation is written before another key is made
+    Given a next key whose revocation did not write
+    When a rotation is asked
+    Then no key is made until the revocation is written
+
+  # @test:TestAPromotionWritesAnUnwrittenRevocationFirst
+  Scenario: An unwritten revocation is written before a switch
+    Given an active key whose revocation did not write, and a next key whose time comes
+    When the switch is made
+    Then the revocation is written first and custody starts with one active key
+
+  # @test:TestARevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced
+  Scenario: A revocation the disk refused is out of the key set and on the bus
+    Given a disk that refuses every write
+    When a key is revoked
+    Then the ask answers an error, the key is not published, and key_revoked is announced once

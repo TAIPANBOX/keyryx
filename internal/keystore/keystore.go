@@ -116,8 +116,12 @@ type held struct {
 	// stateBad marks a record whose state MAC did not hold: it is revoked
 	// in memory, alarmed, and its file is left as it was found.
 	stateBad bool
-	ec       *ecdsa.PrivateKey
-	ml       *mldsa.PrivateKey
+	// unwritten marks a revocation memory holds and the disk may not: the
+	// key is out of use, and the record is written before anything else of
+	// its name is made or switched, and by the next ask to revoke it.
+	unwritten bool
+	ec        *ecdsa.PrivateKey
+	ml        *mldsa.PrivateKey
 }
 
 // Store is the key store. Safe for concurrent use.
@@ -496,6 +500,9 @@ func kidFor(alg policy.Alg, pub []byte) (string, error) {
 }
 
 func (s *Store) generateLocked(name string, alg policy.Alg, state State, activateAt int64) (*held, error) {
+	if err := s.flushLocked(name); err != nil {
+		return nil, err
+	}
 	h := &held{rec: Record{Name: name, Alg: alg, State: state, Created: s.now().Unix(), ActivateAt: activateAt}}
 	switch alg {
 	case policy.MLDSA65:
@@ -546,8 +553,24 @@ func SetFault(f func(step string) error) (restore func()) {
 	return func() { fault = old }
 }
 
+// flushLocked writes every revocation of name that did not write. A record
+// still saying active or next on disk beside a new one is two of them, and the
+// next start refuses that.
+func (s *Store) flushLocked(name string) error {
+	for _, h := range s.keys[name] {
+		if !h.unwritten {
+			continue
+		}
+		if err := s.save(h, h.rec); err != nil {
+			return err
+		}
+		h.unwritten = false
+	}
+	return nil
+}
+
 // save writes rec as h's record and only then holds it: memory never says
-// what the disk may not.
+// what the disk may not. A revocation is the exception, in Revoke.
 func (s *Store) save(h *held, rec Record) error {
 	if _, err := s.write(h, rec); err != nil {
 		return err
@@ -686,6 +709,9 @@ func (s *Store) tick() error {
 }
 
 func (s *Store) promoteLocked(name string, n *held, now int64) error {
+	if err := s.flushLocked(name); err != nil {
+		return err
+	}
 	// The old key leaves on disk first: a failure between the two writes
 	// leaves no active key, never two.
 	if a := s.activeLocked(name); a != nil {
@@ -928,7 +954,8 @@ func (s *Store) Rotate(name string, ahead time.Duration) (Record, error) {
 	return h.rec, nil
 }
 
-// Revoke takes kid out of every key set for good. Revoking the active key
+// Revoke takes kid out of every key set for good, at once: unlike every other
+// change, memory does not wait for the disk. Revoking the active key
 // promotes the next one at once, or creates a fresh active key for a declared
 // name, so signing never falls back to a revoked key.
 func (s *Store) Revoke(kid string) (Record, error) {
@@ -941,8 +968,11 @@ func (s *Store) Revoke(kid string) (Record, error) {
 			}
 			now := s.now().Unix()
 			if h.rec.State == Revoked && !h.stateBad {
-				// An earlier revocation may have failed to make the
-				// replacement: asking again completes it.
+				// An earlier revocation may have failed to write, or to
+				// make the replacement: asking again completes it.
+				if err := s.flushLocked(name); err != nil {
+					return Record{}, err
+				}
 				if err := s.replaceLocked(name, now); err != nil {
 					return Record{}, err
 				}
@@ -964,10 +994,12 @@ func (s *Store) Revoke(kid string) (Record, error) {
 				s.alarms = kept
 				return h.rec, nil
 			}
+			// Closed when the write fails: the key is out of use before the
+			// disk is asked, and the ask answers success only once the
+			// record is durable. A restart before that brings it back.
 			wasActive := h.rec.State == Active
-			rec := h.rec
-			rec.State, rec.Revoked = Revoked, now
-			if err := s.save(h, rec); err != nil {
+			h.rec.State, h.rec.Revoked, h.unwritten = Revoked, now, true
+			if err := s.flushLocked(name); err != nil {
 				return Record{}, err
 			}
 			if wasActive {

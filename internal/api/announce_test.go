@@ -312,17 +312,58 @@ func TestARevocationCompletedByASecondAskAnnouncesTheReplacement(t *testing.T) {
 	if w.Code != http.StatusInternalServerError || writes != 2 {
 		t.Fatalf("a revocation whose replacement did not write: %d after %d writes", w.Code, writes)
 	}
+	// The revocation is written and the key is out: the bus heard of it.
+	if want := []announce.Announcement{announce.Revoked("wardryx-approval", first, "ES256")}; !reflect.DeepEqual(s.ann.got, want) {
+		t.Fatalf("the first ask announced %v, want %v", s.ann.got, want)
+	}
 	s.ann.got = nil
 	if w, _ := s.adm(t, "POST", "/v1/kids/"+first+"/revoke", 0); w.Code != http.StatusOK {
 		t.Fatalf("the second ask: %d", w.Code)
 	}
 	fresh := s.active(t, "wardryx-approval")
-	want := []announce.Announcement{announce.Revoked("wardryx-approval", first, "ES256"), announce.Rotated("wardryx-approval", fresh, first, "ES256")}
+	want := []announce.Announcement{announce.Rotated("wardryx-approval", fresh, first, "ES256")}
 	if !reflect.DeepEqual(s.ann.got, want) {
 		t.Fatalf("the second ask announced %v, want %v", s.ann.got, want)
 	}
 	s.ann.got = nil
 	if w, _ := s.adm(t, "POST", "/v1/kids/"+first+"/revoke", 0); w.Code != http.StatusOK || len(s.ann.got) != 0 {
 		t.Fatalf("a third ask: %d, announced %v", w.Code, s.ann.got)
+	}
+}
+
+// A revocation the disk refuses takes the key out of the key set at once, and
+// the bus hears that it is out, though the ask answers an error.
+func TestARevocationThatDidNotWriteIsOutOfTheKeySetAndAnnounced(t *testing.T) {
+	s := newStand(t)
+	first := s.active(t, "wardryx-approval")
+	restore := keystore.SetFault(func(step string) error {
+		if step == "rename" {
+			return errors.New("no space left on device")
+		}
+		return nil
+	})
+	defer restore()
+	for ask := range 2 {
+		if w, _ := s.adm(t, "POST", "/v1/kids/"+first+"/revoke", 0); w.Code != http.StatusInternalServerError {
+			t.Fatalf("ask %d: %d", ask, w.Code)
+		}
+	}
+	recs, _ := s.srv.Store.Published("wardryx-approval")
+	for _, r := range recs {
+		if r.Kid == first {
+			t.Fatal("the revoked key is still published")
+		}
+	}
+	if want := []announce.Announcement{announce.Revoked("wardryx-approval", first, "ES256")}; !reflect.DeepEqual(s.ann.got, want) {
+		t.Fatalf("announced %v, want %v once", s.ann.got, want)
+	}
+	restore()
+	s.ann.got = nil
+	if w, _ := s.adm(t, "POST", "/v1/kids/"+first+"/revoke", 0); w.Code != http.StatusOK {
+		t.Fatalf("with the disk working: %d", w.Code)
+	}
+	want := []announce.Announcement{announce.Rotated("wardryx-approval", s.active(t, "wardryx-approval"), first, "ES256")}
+	if !reflect.DeepEqual(s.ann.got, want) {
+		t.Fatalf("announced %v, want %v", s.ann.got, want)
 	}
 }

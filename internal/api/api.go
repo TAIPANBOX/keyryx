@@ -619,6 +619,16 @@ func (s *Server) rotate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, publicRecord(rec))
 }
 
+// revoked says whether custody holds kid as revoked.
+func (s *Server) revoked(kid string) bool {
+	for _, rec := range s.Store.Inventory() {
+		if rec.Kid == kid {
+			return rec.State == keystore.Revoked
+		}
+	}
+	return false
+}
+
 // nextRecord is a held key's next key, published and not yet signing.
 func (s *Server) nextRecord(name string) (keystore.Record, bool) {
 	recs, _ := s.Store.Published(name)
@@ -667,6 +677,13 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 				s.unreplaced = map[string]bool{}
 			}
 			s.unreplaced[kid] = true
+		}
+		// A revocation the disk refused still took the key out of the key
+		// set, and the bus hears of what the key set says.
+		if s.revoked(kid) && !s.Announce.Has(announce.KeyRevoked, kid) {
+			if aerr := s.Announce.Enqueue(announce.Revoked(before.Name, kid, string(before.Alg))); aerr != nil {
+				log.Printf("keyryx: the revocation of %s is not announced: %v", kid, aerr)
+			}
 		}
 		refuse(w, http.StatusInternalServerError, route, "store_failed", "kid", kid, "error", err.Error())
 		return

@@ -7,7 +7,7 @@ writers who saw the record when it was written.**
 
 [![CI](https://github.com/TAIPANBOX/keyryx/actions/workflows/ci.yml/badge.svg)](https://github.com/TAIPANBOX/keyryx/actions/workflows/ci.yml)
 ![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)
-![tests](https://img.shields.io/badge/tests-333-brightgreen.svg)
+![tests](https://img.shields.io/badge/tests-342-brightgreen.svg)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Status](https://img.shields.io/badge/runtime%20dependencies-2-blue.svg)
 
@@ -399,7 +399,8 @@ Every `KEYRYX_WITNESS_INTERVAL` it reads, read-only:
   A stream or checkpoint file it read that is deleted, replaced by something
   that is no regular file, or cannot be opened is `witness_stream_truncated`
   with `bytes_now` 0, once until the file is back, and the file that returns is
-  held to what was read. An events directory that cannot be listed does the
+  held to what was read. The alert stream is written only as a regular file with
+  one link that the witness's own uid owns. An events directory that cannot be listed does the
   same for every stream, and every interval logs the error.
 - **every checkpoint file** in `KEYRYX_WITNESS_CHECKPOINTS`, by SPEC 6.5.1's
   steps: each record its own RFC 8785 form, signed by a key whose statement
@@ -496,7 +497,7 @@ each what `GET /v1/statements/{kid}` answered.
 
 ## Testing
 
-306 tests. Tier T3: these are key and signature decisions where a wrong answer
+313 tests. Tier T3: these are key and signature decisions where a wrong answer
 is silent, so every new test is red first and the product code is
 mutation-tested. CI measures total statement coverage on every push (91.0% on
 main as of 2026-11-27, ratchet floor in `.coverage-floor` with a 90% target,
@@ -553,8 +554,10 @@ How this version works, and where each claim was run.
   `keyryx.ndjson` cannot be written it is retried each interval, and a witness
   restarted before that succeeds does not send it again; it is in the witness's
   own signed log either way.
-- **Custody writes before it changes.** A revocation the disk refuses answers
-  an error and the key goes on signing until it is asked again and written.
+- **A revocation the disk refuses holds until a restart.** The key leaves use
+  and the key sets at once and the ask answers an error. Ask again once the
+  disk takes writes: a restart before then brings the key back. Every other key
+  change reaches the disk before custody acts on it.
 - **The witness re-reads from byte zero.** Each interval hashes every stream
   under `KEYRYX_WITNESS_FULL_BYTES` from its start, so the cost of an interval
   grows with the size of those streams.
