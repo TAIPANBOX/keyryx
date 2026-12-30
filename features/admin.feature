@@ -186,3 +186,9 @@ Feature: Rotation and revocation happen on the machine, and the bus hears of the
     Given the built custody with an event stream, and once with an admin key in its environment
     When an operator runs keyryx admin rotate and revoke, and the same routes are asked over the network
     Then the admin key refuses the start, the socket is mode 0600 and closes each connection after one answer, the network has no such route, the bus gets a key_rotated and a key_revoked on one chain, and the use log names the uid
+
+  # @test:TestAnMLDSAKeyIsRevokedByItsKidOnARunningCustody
+  Scenario: An ML-DSA key is revoked by its own kid
+    Given an ML-DSA key custody holds, whose kid carries its algorithm's prefix and a colon
+    When an admin revokes that kid with the command on the admin socket
+    Then the key is revoked and leaves its key set, while a colon anywhere else, or in a key name, is still refused

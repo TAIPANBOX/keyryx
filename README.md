@@ -7,7 +7,7 @@ writers who saw the record when it was written.**
 
 [![CI](https://github.com/TAIPANBOX/keyryx/actions/workflows/ci.yml/badge.svg)](https://github.com/TAIPANBOX/keyryx/actions/workflows/ci.yml)
 ![Go](https://img.shields.io/badge/go-1.27-00ADD8.svg)
-![tests](https://img.shields.io/badge/tests-361-brightgreen.svg)
+![tests](https://img.shields.io/badge/tests-362-brightgreen.svg)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Status](https://img.shields.io/badge/runtime%20dependencies-2-blue.svg)
 
@@ -76,7 +76,7 @@ flowchart TB
   read-only, and reports rewrites, truncations and missing roots
 - [x] The witness keeps its own RFC 9162 log, with tree heads signed by ES384 and ML-DSA-65
 - [x] `keyryx verify` checks a witness log and its streams, offline
-- [x] Releases v0.1.0 (2026-10-18), v0.1.1 (2026-10-19), v0.1.2 (2026-10-19), v0.1.3 (2026-10-26), v0.1.4 (2026-11-07), v0.1.5 (2026-11-12), v0.2.0 (2026-11-25), v0.2.1 (2026-12-02), v0.2.2 (2026-12-19) and v0.2.3 (2026-12-25) are published as `ghcr.io/taipanbox/keyryx:v0.1.0`, `ghcr.io/taipanbox/keyryx:v0.1.1`, `ghcr.io/taipanbox/keyryx:v0.1.2`, `ghcr.io/taipanbox/keyryx:v0.1.3`, `ghcr.io/taipanbox/keyryx:v0.1.4`, `ghcr.io/taipanbox/keyryx:v0.1.5`, `ghcr.io/taipanbox/keyryx:v0.2.0`, `ghcr.io/taipanbox/keyryx:v0.2.1`, `ghcr.io/taipanbox/keyryx:v0.2.2` and `ghcr.io/taipanbox/keyryx:v0.2.3`
+- [x] Releases v0.1.0 (2026-10-18), v0.1.1 (2026-10-19), v0.1.2 (2026-10-19), v0.1.3 (2026-10-26), v0.1.4 (2026-11-07), v0.1.5 (2026-11-12), v0.2.0 (2026-11-25), v0.2.1 (2026-12-02), v0.2.2 (2026-12-19), v0.2.3 (2026-12-25) and v0.2.4 (2026-12-30) are published as `ghcr.io/taipanbox/keyryx:v0.1.0`, `ghcr.io/taipanbox/keyryx:v0.1.1`, `ghcr.io/taipanbox/keyryx:v0.1.2`, `ghcr.io/taipanbox/keyryx:v0.1.3`, `ghcr.io/taipanbox/keyryx:v0.1.4`, `ghcr.io/taipanbox/keyryx:v0.1.5`, `ghcr.io/taipanbox/keyryx:v0.2.0`, `ghcr.io/taipanbox/keyryx:v0.2.1`, `ghcr.io/taipanbox/keyryx:v0.2.2`, `ghcr.io/taipanbox/keyryx:v0.2.3` and `ghcr.io/taipanbox/keyryx:v0.2.4`
 - [x] A consumer in another repository asks for and renews delegated keys: vouchryx v0.5.0 and later, with `VOUCHRYX_SIGNER=keyryx` (see Limits)
 - [ ] A pack built from a real witness run carries the witness's attestation (see Limits)
 - [ ] A cloud key management adapter (not planned: it is metered, and the operator decides)
@@ -88,7 +88,7 @@ The limits of each claim are in [Limits](#limits).
 Pull the published image, or build from source (Go 1.27 or later).
 
 ```sh
-docker pull ghcr.io/taipanbox/keyryx:v0.2.3
+docker pull ghcr.io/taipanbox/keyryx:v0.2.4
 ```
 
 The image is static and distroless, runs as uid 65532, and its entrypoint is
@@ -112,7 +112,7 @@ KEYRYX_WITNESS_DATA=/var/lib/keyryx-witness KEYRYX_WITNESS_ROOT_KEY_FILE=/run/se
 Check the build provenance of a release before running it:
 
 ```sh
-gh attestation verify oci://ghcr.io/taipanbox/keyryx:v0.2.3 -R TAIPANBOX/keyryx
+gh attestation verify oci://ghcr.io/taipanbox/keyryx:v0.2.4 -R TAIPANBOX/keyryx
 ```
 
 Each release carries a build-provenance attestation and an SBOM. v0.1.0 carries
@@ -235,7 +235,8 @@ keyryx admin revoke <kid>
 `keyryx admin` reads `KEYRYX_DATA`, the variable custody itself reads, and
 talks to `KEYRYX_DATA/admin.sock`. In custody's container it needs nothing
 more, for example `docker compose exec keyryx keyryx admin rotate
-wardryx-approval`. It opens neither the store nor the root key. A refusal
+wardryx-approval`. `<kid>` is the key id as `GET /v1/keys` names it; an
+ML-DSA-65 key's begins with `mldsa65:`. It opens neither the store nor the root key. A refusal
 prints its status only; the reason is in custody's log.
 
 Who is served:
@@ -497,7 +498,7 @@ each what `GET /v1/statements/{kid}` answered.
 
 ## Testing
 
-325 tests. Tier T3: these are key and signature decisions where a wrong answer
+326 tests. Tier T3: these are key and signature decisions where a wrong answer
 is silent, so every new test is red first and the product code is
 mutation-tested. CI measures total statement coverage on every push (91.0% on
 main as of 2026-11-27, ratchet floor in `.coverage-floor` with a 90% target,

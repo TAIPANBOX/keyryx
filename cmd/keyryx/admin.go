@@ -21,6 +21,11 @@ import (
 // segment) or a query does not.
 var adminArg = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$`)
 
+// mlKidArg is the one kid with a colon custody mints (keystore kidFor): an
+// ML-DSA-65 key's, the prefix and the base64url of a SHA-256. Only revoke
+// takes it; a key name has no colon.
+var mlKidArg = regexp.MustCompile(`^mldsa65:[A-Za-z0-9_-]{43}$`)
+
 // admin asks custody, on its admin socket, to rotate a key or revoke a kid.
 // The socket is `$KEYRYX_DATA/admin.sock`, the variable custody itself reads,
 // so inside custody's container it needs nothing more. It opens neither the
@@ -32,7 +37,7 @@ func admin(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, "usage: keyryx admin rotate NAME | keyryx admin revoke KID\n")
 		return exitRefused
 	}
-	if !adminArg.MatchString(args[1]) {
+	if !adminArg.MatchString(args[1]) && (args[0] != "revoke" || !mlKidArg.MatchString(args[1])) {
 		fmt.Fprintf(stderr, "keyryx admin: %q is not a key name or a kid\n", args[1])
 		return exitRefused
 	}
